@@ -1,0 +1,230 @@
+#!/usr/bin/env bash
+# Provision and update NixOS dev hosts. Works with the bash 3.2 macOS ships.
+set -euo pipefail
+
+# Physical path: Nix refuses a flake reached through a symlink.
+repo_dir="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd -P)"
+readonly repo_dir
+readonly flake="path:$repo_dir"
+readonly ssh_config="${HERDHOST_SSH_CONFIG:-$HOME/.ssh/config}"
+readonly ssh_hosts_dir="${ssh_config%/*}/herdhost"
+
+readonly EXIT_FAILED=1
+readonly EXIT_USAGE=64
+readonly MIN_MEMORY_MIB=3500 # with 2 GB the installer cannot unpack itself
+readonly MIN_DISK_GIB=19
+readonly BOOT_TIMEOUT_SECONDS=900
+
+usage() {
+  cat <<'USAGE'
+usage: herdhost provision <name> <user@address> [-i <private-key>] [--yes]
+       herdhost deploy <name>
+       herdhost update <name>
+
+  provision  ERASE a fresh Linux machine, install NixOS and the coding
+             harnesses, and set up `ssh <name>` and `herdr --remote <name>`
+  deploy     apply changes in this checkout to a provisioned host
+  update     move to the latest harnesses, tools and OS patches, then deploy
+USAGE
+}
+
+step() { printf '\n==> %s\n' "$*" >&2; }
+die() {
+  printf 'herdhost: %s\n' "$1" >&2
+  exit "${2:-$EXIT_FAILED}"
+}
+
+run_nix() { nix --extra-experimental-features 'nix-command flakes' "$@"; }
+
+require_name() {
+  [[ "$1" =~ ^[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?$ ]] ||
+    die "host name must be lowercase letters, digits and dashes: '$1'" "$EXIT_USAGE"
+}
+
+require_host() {
+  require_name "$1"
+  [ -f "$repo_dir/hosts/$1.nix" ] || die "no hosts/$1.nix -- provision it first"
+}
+
+# Print every value of one fact from detect-host.sh's output.
+fact() { sed -n "s/^$1=//p" <<<"$facts"; }
+
+write_host_file() {
+  local host_file="$1" serial_unit=0
+  # Dedicated servers: OVH's Serial-over-LAN console is the second port.
+  [ "$(fact virtualization)" != none ] || serial_unit=1
+  {
+    printf '# Any NixOS option can be added here: https://search.nixos.org/options\n{\n'
+    printf '  nixpkgs.hostPlatform = "%s-linux";\n\n  herdhost = {\n' "$(fact architecture)"
+    printf '    disk = "%s";\n    grubSerialUnit = %s;\n' "$(fact disk)" "$serial_unit"
+    printf '    authorizedKeys = [\n'
+    fact authorized_key | sed 's/.*/      "&"/'
+    printf '    ];\n  };\n}\n'
+  } >"$host_file"
+}
+
+# Make ssh, and so herdr, read the entries write_ssh_entry creates.
+include_ssh_entries() {
+  local include="Include $ssh_hosts_dir/*.conf" updated
+  mkdir -p "$ssh_hosts_dir"
+  chmod 700 "${ssh_config%/*}" "$ssh_hosts_dir"
+  ! grep -qsxF "$include" "$ssh_config" || return 0
+  if [ -L "$ssh_config" ] || { [ -e "$ssh_config" ] && [ ! -w "$ssh_config" ]; }; then
+    die "$ssh_config is managed elsewhere -- add this as its first line, then run again: $include"
+  fi
+  # Include only applies globally above the first Host block.
+  updated="$(mktemp "$ssh_config.XXXXXX")"
+  printf '%s\n\n' "$include" >"$updated"
+  [ ! -e "$ssh_config" ] || cat "$ssh_config" >>"$updated"
+  chmod 600 "$updated"
+  mv "$updated" "$ssh_config"
+}
+
+write_ssh_entry() {
+  local name="$1" address="$2" port="$3" identity="$4"
+  {
+    printf 'Host %s\n  HostName %s\n  Port %s\n  User agent\n' "$name" "$address" "$port"
+    [ -z "$identity" ] || printf '  IdentityFile "%s"\n  IdentitiesOnly yes\n' "$identity"
+  } >"$ssh_hosts_dir/$name.conf"
+}
+
+report_versions() {
+  # shellcheck disable=SC2016 # expands on the host
+  ssh -o BatchMode=yes "$1" 'for harness in claude codex opencode agy herdr; do
+    printf "%-9s %s\n" "$harness" "$("$harness" --version 2>/dev/null | head -n 1)"
+  done'
+}
+
+wait_for_host() {
+  local deadline=$((SECONDS + BOOT_TIMEOUT_SECONDS))
+  until ssh -o BatchMode=yes -o ConnectTimeout=5 "$1" true 2>/dev/null; do
+    [ "$SECONDS" -lt "$deadline" ] || die "$1 did not come back over SSH -- check its console, then try: ssh $1"
+    sleep 5
+  done
+}
+
+provision() {
+  local name="" target="" identity="" confirmed=no
+  while [ $# -gt 0 ]; do
+    case "$1" in
+      -i)
+        [ $# -ge 2 ] || die "-i needs a private key file" "$EXIT_USAGE"
+        identity="$2"
+        shift
+        ;;
+      --yes) confirmed=yes ;;
+      -*) die "unknown option: $1" "$EXIT_USAGE" ;;
+      *) if [ -z "$name" ]; then name="$1"; elif [ -z "$target" ]; then target="$1"; else die "unexpected argument: $1" "$EXIT_USAGE"; fi ;;
+    esac
+    shift
+  done
+  [ -n "$target" ] || die "provision needs a name and user@address" "$EXIT_USAGE"
+  require_name "$name"
+
+  local ssh_options=(-o StrictHostKeyChecking=accept-new) installer_options=()
+  if [ -n "$identity" ]; then
+    [ -f "$identity" ] || die "no private key at $identity" "$EXIT_USAGE"
+    identity="$(cd "$(dirname "$identity")" && pwd)/$(basename "$identity")"
+    ssh_options+=(-i "$identity" -o IdentitiesOnly=yes)
+    installer_options+=(-i "$identity")
+  fi
+
+  step "Inspecting $target"
+  local facts resolved address port
+  facts="$(ssh "${ssh_options[@]}" "$target" 'sh -s' <"$repo_dir/detect-host.sh")" ||
+    die "could not inspect $target over SSH"
+  resolved="$(ssh "${ssh_options[@]}" -G "$target")"
+  address="$(sed -n 's/^hostname //p' <<<"$resolved")"
+  port="$(sed -n 's/^port //p' <<<"$resolved")"
+
+  [ "$(fact memory_mib)" -ge "$MIN_MEMORY_MIB" ] ||
+    die "$target has $(fact memory_mib) MiB of memory; at least 4 GB is needed"
+  [ "$(fact disk_gib)" -ge "$MIN_DISK_GIB" ] ||
+    die "$target's disk is $(fact disk_gib) GiB; at least 20 GB is needed (40 GB recommended)"
+  [ -n "$(fact authorized_key)" ] || die "found no usable public key in $target's authorized_keys"
+
+  local host_file="$repo_dir/hosts/$name.nix"
+  if [ -f "$host_file" ]; then
+    step "Using the existing hosts/$name.nix"
+  else
+    write_host_file "$host_file"
+    step "Wrote hosts/$name.nix"
+  fi
+  local disk
+  disk="$(run_nix eval --raw "$flake#nixosConfigurations.$name.config.herdhost.disk")"
+  # shellcheck disable=SC2029 # the disk path is meant to expand here
+  ssh "${ssh_options[@]}" "$target" "test -b '$disk'" ||
+    die "hosts/$name.nix installs to $disk, which $target does not have -- fix or delete that file"
+
+  if [ "$confirmed" = no ]; then
+    local answer
+    printf '\nThis ERASES %s on %s.\nType "%s" to continue: ' "$disk" "$target" "$name" >&2
+    read -r answer
+    [ "$answer" = "$name" ] || die "cancelled; nothing was changed on $target"
+  fi
+
+  include_ssh_entries
+  step "Installing NixOS (about 10 minutes)"
+  # Keeping the host keys means known_hosts stays valid across the reinstall.
+  run_nix run "$flake#nixos-anywhere" -- \
+    --flake "$flake#$name" \
+    --target-host "$target" \
+    --ssh-port "$port" \
+    --post-kexec-ssh-port "$port" \
+    --build-on remote \
+    --copy-host-keys \
+    ${installer_options[@]+"${installer_options[@]}"}
+
+  write_ssh_entry "$name" "$address" "$port" "$identity"
+  step "Waiting for $name to boot"
+  wait_for_host "$name"
+  report_versions "$name"
+  step "Ready. Log in to your harnesses (see README), then: herdr --remote $name"
+}
+
+deploy() {
+  [ $# -eq 1 ] || die "deploy needs one host name" "$EXIT_USAGE"
+  local name="$1" system
+  require_host "$name"
+
+  step "Building on $name"
+  system="$(run_nix build "$flake#nixosConfigurations.$name.config.system.build.toplevel" \
+    --eval-store auto --store "ssh-ng://admin@$name" --no-link --print-out-paths)"
+
+  step "Activating $system"
+  # shellcheck disable=SC2029 # the store path is meant to expand here
+  ssh "admin@$name" "sudo nix-env -p /nix/var/nix/profiles/system --set '$system' && sudo '$system/bin/switch-to-configuration' switch"
+  report_versions "$name"
+}
+
+update() {
+  [ $# -eq 1 ] || die "update needs one host name" "$EXIT_USAGE"
+  require_host "$1"
+  local lock="$repo_dir/flake.lock"
+  local previous_lock
+  previous_lock="$(mktemp)"
+  cp "$lock" "$previous_lock"
+  # A failed update leaves the last working pins in place.
+  # shellcheck disable=SC2064 # expand now: locals are gone when the trap runs
+  trap "cp '$previous_lock' '$lock'; rm -f '$previous_lock'" EXIT
+
+  step "Updating flake.lock"
+  run_nix flake update --flake "$flake"
+  deploy "$1"
+
+  trap - EXIT
+  rm -f "$previous_lock"
+}
+
+[ $# -ge 1 ] || { usage >&2; exit "$EXIT_USAGE"; }
+command="$1"
+shift
+case "$command" in
+  -h | --help | help) usage; exit 0 ;;
+  provision | deploy | update) ;;
+  *) usage >&2; die "unknown command: $command" "$EXIT_USAGE" ;;
+esac
+for dependency in nix ssh; do
+  command -v "$dependency" >/dev/null || die "$dependency is not installed"
+done
+"$command" "$@"
