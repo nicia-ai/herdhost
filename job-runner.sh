@@ -16,6 +16,8 @@ readonly job_dir
 readonly EXIT_SETUP=70
 readonly KILL_GRACE=30s
 readonly CPUS_PER_SLOT=8
+readonly START_FREE_GIB="${HERDHOST_START_FREE_GIB:-40}"
+readonly FULL_DISK_GIB="${HERDHOST_FULL_DISK_GIB:-2}"
 readonly MAX_RESULT_BYTES=$((8 * 1024 * 1024))
 readonly shard_dir="$job_dir/shard-$shard"
 readonly results_dir="$shard_dir/results"
@@ -68,6 +70,25 @@ take_slot() {
   done
 }
 
+free_gib() { df -Pk "$HOME" | awk 'NR == 2 { print int($4 / 1048576) }'; }
+
+# Build output is only a cache. When space is short, the workspaces that were
+# idle longest lose theirs; one with a job in it is locked and stays as it is.
+make_room() {
+  local root="$1" lock name directory
+  while read -r lock; do
+    [ "$(free_gib)" -lt "$START_FREE_GIB" ] || return 0
+    name="${lock##*/workspace-}"
+    for directory in "$root"/work/*/*/; do
+      directory="${directory%/}"
+      [ "$(tr / _ <<<"${directory#"$root/work/"}")" = "$name" ] || continue
+      ! flock -n "$lock" git -C "$directory" clean -ffdxq || echo "disk space is short: cleaned ${directory#"$root/work/"}"
+    done
+  done < <(ls -tr "$locks_dir"/workspace-* 2>/dev/null)
+  [ "$(free_gib)" -ge "$START_FREE_GIB" ] ||
+    fail_setup "only $(free_gib) GiB of disk are free, and a job needs $START_FREE_GIB"
+}
+
 # A workspace keeps ignored files such as build output between jobs. --fresh
 # removes those too.
 prepare_worker_workspace() {
@@ -83,6 +104,7 @@ prepare_worker_workspace() {
   flock 9
   echo "waiting for a slot"
   take_slot
+  make_room "$root"
 
   exec 7>"$locks_dir/repo-$JOB_PROJECT"
   flock 7
@@ -140,5 +162,7 @@ code=0
 # The job must not inherit the locks: a process it leaves behind would hold them.
 timeout --kill-after="$KILL_GRACE" "${JOB_TIMEOUT_MINUTES}m" \
   bash -eo pipefail "$job_dir/command.sh" </dev/null 7>&- 8>&- 9>&- || code=$?
+[ "$code" -eq 0 ] || [ "$(free_gib)" -ge "$FULL_DISK_GIB" ] ||
+  fail_setup "the job exited $code with a full disk, so its failure says nothing about the code"
 [ "$mode" != latchkey ] || print_results
 finish "$code"

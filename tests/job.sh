@@ -35,6 +35,7 @@ work="$(mktemp -d)"
 export HOME="$work/laptop" HERDHOST_JOBS_DIR="$work/jobs" FAKE_ROOT="$work/remote"
 mkdir -p "$HOME" "$work/bin" "$FAKE_ROOT"
 export PATH="$work/bin:$PATH" GIT_CONFIG_GLOBAL="$work/gitconfig"
+export HERDHOST_START_FREE_GIB=0 HERDHOST_FULL_DISK_GIB=0
 git config --global user.name test
 git config --global user.email test@example.com
 git config --global init.defaultBranch main
@@ -132,6 +133,11 @@ check "... and visible to the next job" 0 herdhost job run --on box -- 'test -e 
 check "leftover untracked files are not" 0 herdhost job run --on box -- 'touch stray; echo changed >file'
 check "... and tracked files are restored" 0 herdhost job run --on box -- 'test ! -e stray && grep -q two file'
 check "--fresh removes build output" 0 herdhost job run --on box --fresh -- 'test ! -e target/kept'
+herdhost job run --on box --workspace idle -- 'mkdir -p target && touch target/kept' >/dev/null 2>&1
+HERDHOST_START_FREE_GIB=999999 check "a job without enough disk space is no verdict" 75 herdhost job run --on box -- true
+check "... after idle workspaces lost their build output" 0 herdhost job run --on box --workspace idle -- 'test ! -e target/kept && grep -q two file'
+HERDHOST_FULL_DISK_GIB=999999 check "a failure on a full disk is no verdict" 75 herdhost job run --on box -- 'exit 1'
+HERDHOST_FULL_DISK_GIB=999999 check "... but a pass counts" 0 herdhost job run --on box -- true
 check "result files come back" 0 herdhost job run --on box -- 'echo 42 >"$HERDHOST_RESULTS/answer"'
 check "... with their content" 0 grep -qx 42 "$(latest)shard-1/results/answer"
 check "a worker's job builds with its share of the CPUs" 0 herdhost job run --on box -- 'test "$CARGO_BUILD_JOBS" = 8'

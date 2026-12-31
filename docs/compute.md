@@ -94,6 +94,9 @@ herdhost pool up shards 8 --spot --hours 2
 - Nothing limits a job's memory. Keep to the job's share, about 14 GB on a
   machine with 2 GB per CPU, and give containers a `--memory` limit. One job
   above its share can stop every other job and SSH.
+- Build output in a workspace is a cache. A job that finds less than 40 GiB free
+  removes the ignored files of the workspaces that were idle longest. If that is
+  not enough, or the disk is full when a command fails, the job has no verdict.
 - Compiled Rust crates are shared between workspaces through sccache.
 
 ## Latchkey
