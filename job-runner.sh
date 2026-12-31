@@ -17,6 +17,8 @@ readonly EXIT_SETUP=70
 readonly KILL_GRACE=30s
 readonly CPUS_PER_SLOT=8
 readonly START_FREE_GIB="${HERDHOST_START_FREE_GIB:-40}"
+readonly LOW_DISK_GIB="${HERDHOST_LOW_DISK_GIB:-20}"
+readonly DISK_CHECK_SECONDS="${HERDHOST_DISK_CHECK_SECONDS:-10}"
 readonly FULL_DISK_GIB="${HERDHOST_FULL_DISK_GIB:-2}"
 readonly MAX_RESULT_BYTES=$((8 * 1024 * 1024))
 readonly shard_dir="$job_dir/shard-$shard"
@@ -75,9 +77,9 @@ free_gib() { df -Pk "$HOME" | awk 'NR == 2 { print int($4 / 1048576) }'; }
 # Build output is only a cache. When space is short, the workspaces that were
 # idle longest lose theirs; one with a job in it is locked and stays as it is.
 make_room() {
-  local root="$1" lock name directory
+  local root="$1" wanted_gib="$2" lock name directory
   while read -r lock; do
-    [ "$(free_gib)" -lt "$START_FREE_GIB" ] || return 0
+    [ "$(free_gib)" -lt "$wanted_gib" ] || return 0
     name="${lock##*/workspace-}"
     for directory in "$root"/work/*/*/; do
       directory="${directory%/}"
@@ -85,8 +87,19 @@ make_room() {
       ! flock -n "$lock" git -C "$directory" clean -ffdxq || echo "disk space is short: cleaned ${directory#"$root/work/"}"
     done
   done < <(ls -tr "$locks_dir"/workspace-* 2>/dev/null)
-  [ "$(free_gib)" -ge "$START_FREE_GIB" ] ||
-    fail_setup "only $(free_gib) GiB of disk are free, and a job needs $START_FREE_GIB"
+}
+
+# One job can fill the disk after the others have started. Names the largest
+# workspaces while they still exist, then makes room.
+watch_disk() {
+  local root="$1"
+  while sleep "$DISK_CHECK_SECONDS"; do
+    [ "$(free_gib)" -lt "$LOW_DISK_GIB" ] || continue
+    printf 'herdhost: disk space is low during this job, %s GiB free; largest workspaces:\n' "$(free_gib)"
+    du -sh "$root"/work/*/* 2>/dev/null | sort -rh | head -n 5
+    make_room "$root" "$LOW_DISK_GIB"
+    sleep 60
+  done
 }
 
 # A workspace keeps ignored files such as build output between jobs. --fresh
@@ -104,7 +117,9 @@ prepare_worker_workspace() {
   flock 9
   echo "waiting for a slot"
   take_slot
-  make_room "$root"
+  make_room "$root" "$START_FREE_GIB"
+  [ "$(free_gib)" -ge "$START_FREE_GIB" ] ||
+    fail_setup "only $(free_gib) GiB of disk are free, and a job needs $START_FREE_GIB"
 
   exec 7>"$locks_dir/repo-$JOB_PROJECT"
   flock 7
@@ -155,13 +170,23 @@ printf 'commit:  %s\n' "$JOB_COMMIT"
 
 export HERDHOST_JOB="$JOB_ID" HERDHOST_COMMIT="$JOB_COMMIT" HERDHOST_RESULTS="$results_dir"
 export HERDHOST_SHARD="$shard" HERDHOST_SHARDS="$JOB_SHARDS"
-# Cargo starts one linker per CPU by default. In a large workspace that alone
-# fills the memory and the disk queue of a machine that other jobs share.
-[ "$mode" != worker ] || export CARGO_BUILD_JOBS="${CARGO_BUILD_JOBS:-$CPUS_PER_SLOT}"
+watcher=""
+if [ "$mode" = worker ]; then
+  # Cargo starts one linker per CPU by default. In a large workspace that alone
+  # fills the memory and the disk queue of a machine that other jobs share.
+  export CARGO_BUILD_JOBS="${CARGO_BUILD_JOBS:-$CPUS_PER_SLOT}"
+  # Debug information makes the test programs of a large workspace many times
+  # larger. Panic messages keep their file and line without it.
+  export CARGO_PROFILE_DEV_DEBUG="${CARGO_PROFILE_DEV_DEBUG:-0}" CARGO_PROFILE_TEST_DEBUG="${CARGO_PROFILE_TEST_DEBUG:-0}"
+  export CARGO_PROFILE_DEV_STRIP="${CARGO_PROFILE_DEV_STRIP:-symbols}" CARGO_PROFILE_TEST_STRIP="${CARGO_PROFILE_TEST_STRIP:-symbols}"
+  watch_disk "$HOME/herdhost" 7>&- 8>&- 9>&- &
+  watcher=$!
+fi
 code=0
 # The job must not inherit the locks: a process it leaves behind would hold them.
 timeout --kill-after="$KILL_GRACE" "${JOB_TIMEOUT_MINUTES}m" \
   bash -eo pipefail "$job_dir/command.sh" </dev/null 7>&- 8>&- 9>&- || code=$?
+[ -z "$watcher" ] || { pkill -P "$watcher" || true; kill "$watcher" 2>/dev/null || true; wait "$watcher" 2>/dev/null || true; }
 [ "$code" -eq 0 ] || [ "$(free_gib)" -ge "$FULL_DISK_GIB" ] ||
   fail_setup "the job exited $code with a full disk, so its failure says nothing about the code"
 [ "$mode" != latchkey ] || print_results

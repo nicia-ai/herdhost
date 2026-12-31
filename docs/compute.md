@@ -86,16 +86,17 @@ herdhost pool up shards 8 --spot --hours 2
 - A machine runs one job per 8 CPUs; others wait. `HERDHOST_SLOTS` in the
   worker's login environment changes that. For timings, use a machine alone.
 - Large builds wait for the disk before they run out of CPUs: many test programs
-  are linked at once. Workers get 500 MiB/s, and it helps to set
-  `CARGO_PROFILE_DEV_DEBUG=0` and `CARGO_PROFILE_DEV_STRIP=symbols` (and the
-  same for `TEST`). `cat /proc/pressure/io` shows whether a build waits.
-  A job on a worker builds with `CARGO_BUILD_JOBS=8`, its share of the CPUs; set
-  the variable in the command if the job has the machine to itself.
+  are linked at once. A job on a worker therefore builds with
+  `CARGO_BUILD_JOBS=8`, its share of the CPUs, and without debug information.
+  Set the `CARGO_...` variable in the command to change that; debug information
+  can turn 5 GB of build output into 75 GB. `cat /proc/pressure/io` shows
+  whether a build waits.
 - Nothing limits a job's memory. Keep to the job's share, about 14 GB on a
   machine with 2 GB per CPU, and give containers a `--memory` limit. One job
   above its share can stop every other job and SSH.
 - Build output in a workspace is a cache. A job that finds less than 40 GiB free
-  removes the ignored files of the workspaces that were idle longest. If that is
+  removes the ignored files of the workspaces that were idle longest, and so does
+  a running job below 20 GiB, after printing the largest workspaces. If that is
   not enough, or the disk is full when a command fails, the job has no verdict.
 - Compiled Rust crates are shared between workspaces through sccache.
 

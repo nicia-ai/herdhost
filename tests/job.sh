@@ -35,7 +35,7 @@ work="$(mktemp -d)"
 export HOME="$work/laptop" HERDHOST_JOBS_DIR="$work/jobs" FAKE_ROOT="$work/remote"
 mkdir -p "$HOME" "$work/bin" "$FAKE_ROOT"
 export PATH="$work/bin:$PATH" GIT_CONFIG_GLOBAL="$work/gitconfig"
-export HERDHOST_START_FREE_GIB=0 HERDHOST_FULL_DISK_GIB=0
+export HERDHOST_START_FREE_GIB=0 HERDHOST_LOW_DISK_GIB=0 HERDHOST_FULL_DISK_GIB=0
 git config --global user.name test
 git config --global user.email test@example.com
 git config --global init.defaultBranch main
@@ -52,6 +52,12 @@ mkdir -p "$FAKE_ROOT/$host"; cd "$FAKE_ROOT/$host" || exit 255
 case "$*" in *"tail -c"*) if [ -e "$FAKE_ROOT/$host.cut" ]; then
   rm "$FAKE_ROOT/$host.cut"; HOME="$PWD" timeout 1 bash -c "$*"; exit 255; fi ;; esac
 HOME="$PWD" exec bash -c "$*"
+FAKE
+# While $FAKE_ROOT/slow-log exists, a followed log arrives late, as on a busy machine.
+cat >"$work/bin/tail" <<'FAKE'
+#!/bin/bash
+case " $* " in *" -f "*) [ ! -e "$FAKE_ROOT/slow-log" ] || sleep 5 ;; esac
+exec /usr/bin/tail "$@"
 FAKE
 # $FAKE_ROOT/latchkey-mode: rerun, cut or damage what comes back.
 cat >"$work/bin/latchkey" <<'FAKE'
@@ -136,14 +142,22 @@ check "--fresh removes build output" 0 herdhost job run --on box --fresh -- 'tes
 herdhost job run --on box --workspace idle -- 'mkdir -p target && touch target/kept' >/dev/null 2>&1
 HERDHOST_START_FREE_GIB=999999 check "a job without enough disk space is no verdict" 75 herdhost job run --on box -- true
 check "... after idle workspaces lost their build output" 0 herdhost job run --on box --workspace idle -- 'test ! -e target/kept && grep -q two file'
+herdhost job run --on box --workspace idle -- 'mkdir -p target && touch target/kept' >/dev/null 2>&1
+HERDHOST_LOW_DISK_GIB=999999 HERDHOST_DISK_CHECK_SECONDS=1 check "a job that runs low on disk space still finishes" 0 herdhost job run --on box -- 'mkdir -p target && touch target/own; sleep 4; test -e target/own'
+check "... names the largest workspaces" 0 grep -q "largest workspaces" "$(latest)shard-1/log"
+check "... and cleans only the idle ones" 0 herdhost job run --on box --workspace idle -- 'test ! -e target/kept'
 HERDHOST_FULL_DISK_GIB=999999 check "a failure on a full disk is no verdict" 75 herdhost job run --on box -- 'exit 1'
 HERDHOST_FULL_DISK_GIB=999999 check "... but a pass counts" 0 herdhost job run --on box -- true
 check "result files come back" 0 herdhost job run --on box -- 'echo 42 >"$HERDHOST_RESULTS/answer"'
 check "... with their content" 0 grep -qx 42 "$(latest)shard-1/results/answer"
-check "a worker's job builds with its share of the CPUs" 0 herdhost job run --on box -- 'test "$CARGO_BUILD_JOBS" = 8'
+check "a worker's job builds with its share of the CPUs" 0 herdhost job run --on box -- 'test "$CARGO_BUILD_JOBS" = 8 && test "$CARGO_PROFILE_TEST_DEBUG" = 0'
 check "every shard runs once with its own number" 0 herdhost job run --on box --shards 3 -- 'echo "$HERDHOST_SHARD/$HERDHOST_SHARDS" >"$HERDHOST_RESULTS/n"'
 check "... and is recorded" 0 bash -c "cat '$(latest)'shard-*/results/n | sort | paste -sd, | grep -qx 1/3,2/3,3/3"
 check "one failed shard fails the job" 1 herdhost job run --on box --shards 3 -- '[ "$HERDHOST_SHARD" != 2 ]'
+touch "$FAKE_ROOT/slow-log"
+check "a log that arrives late is still complete" 0 herdhost job run --on box -- 'echo the end'
+check "... to its last line" 0 grep -q "^the end" "$(latest)shard-1/log"
+rm "$FAKE_ROOT/slow-log"
 touch "$FAKE_ROOT/box.cut"
 check "a lost connection does not lose or rerun the job" 0 herdhost job run --on box -- 'for i in 1 2 3 4; do echo "line $i"; sleep 1; done'
 check "... and the log is whole" 0 bash -c "grep -c '^line' '$(latest)shard-1/log' | grep -qx 4"

@@ -127,6 +127,9 @@ follow_worker() {
     [ "$SECONDS" -lt "$deadline" ] || return 0
     sleep 5
   done
+  # The job is over, so its log is complete; the follower may have missed the end.
+  received="$(wc -c <"$directory/log" | tr -d ' ')"
+  quiet_ssh "$host" "tail -c +$((received + 1)) $remote/log" </dev/null >>"$directory/log" || true
   mkdir -p "$directory/results"
   quiet_ssh "$host" "tar -czf - -C $remote/results ." </dev/null | tar -xzf - -C "$directory/results" ||
     touch "$directory/results-incomplete"
