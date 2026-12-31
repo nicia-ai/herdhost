@@ -89,6 +89,11 @@ herdhost pool up shards 8 --spot --hours 2
   are linked at once. Workers get 500 MiB/s, and it helps to set
   `CARGO_PROFILE_DEV_DEBUG=0` and `CARGO_PROFILE_DEV_STRIP=symbols` (and the
   same for `TEST`). `cat /proc/pressure/io` shows whether a build waits.
+  A job on a worker builds with `CARGO_BUILD_JOBS=8`, its share of the CPUs; set
+  the variable in the command if the job has the machine to itself.
+- Nothing limits a job's memory. Keep to the job's share, about 14 GB on a
+  machine with 2 GB per CPU, and give containers a `--memory` limit. One job
+  above its share can stop every other job and SSH.
 - Compiled Rust crates are shared between workspaces through sccache.
 
 ## Latchkey

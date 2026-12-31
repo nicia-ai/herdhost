@@ -134,6 +134,7 @@ check "... and tracked files are restored" 0 herdhost job run --on box -- 'test 
 check "--fresh removes build output" 0 herdhost job run --on box --fresh -- 'test ! -e target/kept'
 check "result files come back" 0 herdhost job run --on box -- 'echo 42 >"$HERDHOST_RESULTS/answer"'
 check "... with their content" 0 grep -qx 42 "$(latest)shard-1/results/answer"
+check "a worker's job builds with its share of the CPUs" 0 herdhost job run --on box -- 'test "$CARGO_BUILD_JOBS" = 8'
 check "every shard runs once with its own number" 0 herdhost job run --on box --shards 3 -- 'echo "$HERDHOST_SHARD/$HERDHOST_SHARDS" >"$HERDHOST_RESULTS/n"'
 check "... and is recorded" 0 bash -c "cat '$(latest)'shard-*/results/n | sort | paste -sd, | grep -qx 1/3,2/3,3/3"
 check "one failed shard fails the job" 1 herdhost job run --on box --shards 3 -- '[ "$HERDHOST_SHARD" != 2 ]'

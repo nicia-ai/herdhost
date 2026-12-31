@@ -133,6 +133,9 @@ printf 'commit:  %s\n' "$JOB_COMMIT"
 
 export HERDHOST_JOB="$JOB_ID" HERDHOST_COMMIT="$JOB_COMMIT" HERDHOST_RESULTS="$results_dir"
 export HERDHOST_SHARD="$shard" HERDHOST_SHARDS="$JOB_SHARDS"
+# Cargo starts one linker per CPU by default. In a large workspace that alone
+# fills the memory and the disk queue of a machine that other jobs share.
+[ "$mode" != worker ] || export CARGO_BUILD_JOBS="${CARGO_BUILD_JOBS:-$CPUS_PER_SLOT}"
 code=0
 # The job must not inherit the locks: a process it leaves behind would hold them.
 timeout --kill-after="$KILL_GRACE" "${JOB_TIMEOUT_MINUTES}m" \
