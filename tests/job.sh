@@ -151,6 +151,22 @@ HERDHOST_FULL_DISK_GIB=999999 check "... but a pass counts" 0 herdhost job run -
 check "result files come back" 0 herdhost job run --on box -- 'echo 42 >"$HERDHOST_RESULTS/answer"'
 check "... with their content" 0 grep -qx 42 "$(latest)shard-1/results/answer"
 check "a worker's job builds with its share of the CPUs" 0 herdhost job run --on box -- 'test "$CARGO_BUILD_JOBS" = 8 && test "$CARGO_PROFILE_TEST_DEBUG" = 0'
+export HERDHOST_SLOTS=3
+check "a job is running" 0 herdhost job run --on box --workspace early --detach -- 'sleep 6; date +%s%N >"$HERDHOST_RESULTS/end"'
+early="$(grep -E '^job-' "$work/output")"
+until grep -q '^commit:' "$HERDHOST_JOBS_DIR/$early/shard-1/log" "$FAKE_ROOT/box/herdhost/runs/$early/shard-1/log" 2>/dev/null; do sleep 0.2; done
+check "... an exclusive job is queued" 0 herdhost job run --on box --workspace alone --exclusive --detach -- 'date +%s%N >"$HERDHOST_RESULTS/start"; sleep 4; date +%s%N >"$HERDHOST_RESULTS/end"'
+alone="$(grep -E '^job-' "$work/output")"
+until grep -q '^waiting for the whole machine' "$FAKE_ROOT/box/herdhost/runs/$alone/shard-1/log" 2>/dev/null; do sleep 0.2; done
+sleep 1
+check "... and a later job passes" 0 herdhost job run --on box --workspace late -- 'date +%s%N >"$HERDHOST_RESULTS/start"'
+late="$(basename "$(latest)")"
+herdhost job wait "$early" >/dev/null 2>&1; herdhost job wait "$alone" >/dev/null 2>&1
+at() { cat "$HERDHOST_JOBS_DIR/$1/shard-1/results/$2"; }
+check "the exclusive job started after the running one ended" 0 test "$(at "$alone" start)" -gt "$(at "$early" end)"
+check "... and the later one after the exclusive one" 0 test "$(at "$late" start)" -gt "$(at "$alone" end)"
+unset HERDHOST_SLOTS
+check "--exclusive is refused on Latchkey" 64 herdhost job run --on latchkey --exclusive -- true
 check "every shard runs once with its own number" 0 herdhost job run --on box --shards 3 -- 'echo "$HERDHOST_SHARD/$HERDHOST_SHARDS" >"$HERDHOST_RESULTS/n"'
 check "... and is recorded" 0 bash -c "cat '$(latest)'shard-*/results/n | sort | paste -sd, | grep -qx 1/3,2/3,3/3"
 check "one failed shard fails the job" 1 herdhost job run --on box --shards 3 -- '[ "$HERDHOST_SHARD" != 2 ]'

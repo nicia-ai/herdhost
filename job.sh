@@ -34,6 +34,8 @@ usage: herdhost job run --on <target> [options] -- <command>
             --workspace  workers: which kept build directory to use
                          (default: the name of this checkout's directory)
             --fresh      workers: remove kept build output first
+            --exclusive  workers: for timings. Wait until every other job on the
+                         machine has ended; later jobs wait for this one
             --size       latchkey: small, medium, large (default) or xlarge
             --budget     latchkey: stop a shard once it has cost this many dollars
             --detach     start the job, print its name and return
@@ -64,7 +66,7 @@ load_job() {
 
 write_job() {
   local variable
-  for variable in JOB_ID JOB_NAME JOB_PROJECT JOB_COMMIT JOB_TARGET JOB_SHARDS JOB_WORKSPACE JOB_FRESH \
+  for variable in JOB_ID JOB_NAME JOB_PROJECT JOB_COMMIT JOB_TARGET JOB_SHARDS JOB_WORKSPACE JOB_FRESH JOB_EXCLUSIVE \
     JOB_TIMEOUT_MINUTES JOB_STARTED; do
     printf '%s=%q\n' "$variable" "${!variable}"
   done >"$job_dir/job.settings"
@@ -260,9 +262,9 @@ finish_job() {
     esac
   done
   jq -n --arg id "$JOB_ID" --arg project "$JOB_PROJECT" --arg commit "$JOB_COMMIT" --arg target "$JOB_TARGET" \
-    --arg fresh "$JOB_FRESH" --rawfile command "$job_dir/command.sh" --arg started "$JOB_STARTED" \
+    --arg fresh "$JOB_FRESH" --arg exclusive "${JOB_EXCLUSIVE:-no}" --rawfile command "$job_dir/command.sh" --arg started "$JOB_STARTED" \
     --arg finished "$finished" --arg verdict "$overall" --argjson shards "$shards" \
-    '{id: $id, project: $project, commit: $commit, target: $target, fresh: ($fresh == "yes" or $target == "latchkey"),
+    '{id: $id, project: $project, commit: $commit, target: $target, fresh: ($fresh == "yes" or $target == "latchkey"), exclusive: ($exclusive == "yes"),
       command: ($command | rtrimstr("\n")), started: $started, finished: $finished, verdict: $verdict, shards: $shards}' \
     >"$job_dir/job.json"
   step "$JOB_ID: $overall ($job_dir)"
@@ -277,7 +279,7 @@ finish_job() {
 
 job_run() {
   local target="" commit=HEAD size=large budget="" detach=no
-  JOB_NAME=job JOB_SHARDS=1 JOB_TIMEOUT_MINUTES="$DEFAULT_TIMEOUT_MINUTES" JOB_WORKSPACE="" JOB_FRESH=no
+  JOB_NAME=job JOB_SHARDS=1 JOB_TIMEOUT_MINUTES="$DEFAULT_TIMEOUT_MINUTES" JOB_WORKSPACE="" JOB_FRESH=no JOB_EXCLUSIVE=no
   while [ $# -gt 0 ]; do
     case "$1" in
       --on | --commit | --name | --shards | --timeout | --workspace | --size | --budget)
@@ -295,6 +297,7 @@ job_run() {
         shift
         ;;
       --fresh) JOB_FRESH=yes ;;
+      --exclusive) JOB_EXCLUSIVE=yes ;;
       --detach) detach=yes ;;
       --) shift; break ;;
       *) die "unexpected argument: $1 (the command goes after --)" "$EXIT_USAGE" ;;
@@ -308,6 +311,7 @@ job_run() {
     die "--shards must be 1 to $MAX_SHARDS" "$EXIT_USAGE"
   [[ "$JOB_TIMEOUT_MINUTES" =~ ^[1-9][0-9]{0,3}$ ]] || die "--timeout must be a number of minutes" "$EXIT_USAGE"
   [[ "$target" =~ ^[A-Za-z0-9][A-Za-z0-9._-]*$ ]] || die "not a target: $target" "$EXIT_USAGE"
+  [ "$target" != "$LATCHKEY" ] || [ "$JOB_EXCLUSIVE" = no ] || die "--exclusive is for workers" "$EXIT_USAGE"
   [ "$target" != "$LATCHKEY" ] || [ $((JOB_TIMEOUT_MINUTES + LATCHKEY_SETUP_MINUTES)) -le "$LATCHKEY_MAX_MINUTES" ] ||
     die "Latchkey allows at most $((LATCHKEY_MAX_MINUTES - LATCHKEY_SETUP_MINUTES)) minutes" "$EXIT_USAGE"
 

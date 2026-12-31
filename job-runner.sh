@@ -57,18 +57,39 @@ machine_facts() {
     "$(awk '/^MemTotal/ { print int($2 / 1024) }' /proc/meminfo)" "$(cut -d' ' -f1-3 /proc/loadavg)"
 }
 
+slot_count() {
+  local slots="${HERDHOST_SLOTS:-$(($(nproc) / CPUS_PER_SLOT))}"
+  [ "$slots" -ge 1 ] || slots=1
+  echo "$slots"
+}
+
 # Waits for one of the machine's slots, so that jobs sharing it do not starve
-# each other. The slot is held until this process ends.
+# each other. The slot is held until this process ends. The door is only passed
+# through: an exclusive job closes it.
 take_slot() {
   local slots slot
-  slots="${HERDHOST_SLOTS:-$(($(nproc) / CPUS_PER_SLOT))}"
-  [ "$slots" -ge 1 ] || slots=1
+  slots="$(slot_count)"
   while :; do
+    exec 6>"$locks_dir/door"
+    flock -s 6
     for ((slot = 1; slot <= slots; slot++)); do
       exec 8>"$locks_dir/slot-$slot"
-      ! flock -n 8 || return 0
+      ! flock -n 8 || { exec 6>&-; return 0; }
     done
+    exec 6>&-
     sleep 2
+  done
+}
+
+# Closes the door to later jobs, waits until the running ones have ended, and
+# holds the door until this process ends.
+take_machine() {
+  local slots slot
+  slots="$(slot_count)"
+  exec 6>"$locks_dir/door"
+  flock 6
+  for ((slot = 1; slot <= slots; slot++)); do
+    flock "$locks_dir/slot-$slot" true
   done
 }
 
@@ -115,8 +136,13 @@ prepare_worker_workspace() {
   echo "waiting for workspace ${source_dir#"$root/work/"}"
   exec 9>"$locks_dir/workspace-$(tr / _ <<<"${source_dir#"$root/work/"}")"
   flock 9
-  echo "waiting for a slot"
-  take_slot
+  if [ "$JOB_EXCLUSIVE" = yes ]; then
+    echo "waiting for the whole machine"
+    take_machine
+  else
+    echo "waiting for a slot"
+    take_slot
+  fi
   make_room "$root" "$START_FREE_GIB"
   [ "$(free_gib)" -ge "$START_FREE_GIB" ] ||
     fail_setup "only $(free_gib) GiB of disk are free, and a job needs $START_FREE_GIB"
@@ -174,18 +200,20 @@ watcher=""
 if [ "$mode" = worker ]; then
   # Cargo starts one linker per CPU by default. In a large workspace that alone
   # fills the memory and the disk queue of a machine that other jobs share.
-  export CARGO_BUILD_JOBS="${CARGO_BUILD_JOBS:-$CPUS_PER_SLOT}"
+  build_jobs="$CPUS_PER_SLOT"
+  [ "$JOB_EXCLUSIVE" = no ] || build_jobs="$(nproc)"
+  export CARGO_BUILD_JOBS="${CARGO_BUILD_JOBS:-$build_jobs}"
   # Debug information makes the test programs of a large workspace many times
   # larger. Panic messages keep their file and line without it.
   export CARGO_PROFILE_DEV_DEBUG="${CARGO_PROFILE_DEV_DEBUG:-0}" CARGO_PROFILE_TEST_DEBUG="${CARGO_PROFILE_TEST_DEBUG:-0}"
   export CARGO_PROFILE_DEV_STRIP="${CARGO_PROFILE_DEV_STRIP:-symbols}" CARGO_PROFILE_TEST_STRIP="${CARGO_PROFILE_TEST_STRIP:-symbols}"
-  watch_disk "$HOME/herdhost" 7>&- 8>&- 9>&- &
+  watch_disk "$HOME/herdhost" 6>&- 7>&- 8>&- 9>&- &
   watcher=$!
 fi
 code=0
 # The job must not inherit the locks: a process it leaves behind would hold them.
 timeout --kill-after="$KILL_GRACE" "${JOB_TIMEOUT_MINUTES}m" \
-  bash -eo pipefail "$job_dir/command.sh" </dev/null 7>&- 8>&- 9>&- || code=$?
+  bash -eo pipefail "$job_dir/command.sh" </dev/null 6>&- 7>&- 8>&- 9>&- || code=$?
 [ -z "$watcher" ] || { pkill -P "$watcher" || true; kill "$watcher" 2>/dev/null || true; wait "$watcher" 2>/dev/null || true; }
 [ "$code" -eq 0 ] || [ "$(free_gib)" -ge "$FULL_DISK_GIB" ] ||
   fail_setup "the job exited $code with a full disk, so its failure says nothing about the code"

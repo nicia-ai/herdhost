@@ -18,7 +18,8 @@ herdhost job run --on latchkey --shards 8 --name gate -- './scripts/gate.sh'  # 
 - Editing and testing again and again: `--on builder`.
 - Full suite, seeds, fault tests, merge gates: `--on latchkey --shards N`, or
   `--on <host> --fresh`. A gate must not run in a kept workspace without `--fresh`.
-- Timings: a machine nobody else uses. Never Latchkey, never a busy builder.
+- Timings: `--exclusive` on a worker. It waits for running jobs and holds back
+  later ones, so build in an ordinary job first. Never Latchkey.
 - macOS behaviour: this Mac.
 
 ## Rules

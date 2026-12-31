@@ -15,7 +15,7 @@ herdhost job run --on latchkey --shards 8 --name gate -- './scripts/gate.sh'
 | Build, run a few tests, repeat | a kept pool (`builder`) | build output stays between jobs |
 | Full gates, many seeds, fault tests | `latchkey`, in shards | a new machine for every shard |
 | Many shards of a repository that may not leave our account | a temporary pool | same command, our own machines |
-| Benchmarks and timings | a pool of one that nothing else uses | shared machines give false numbers |
+| Benchmarks and timings | `--exclusive` on a worker, or a pool of one | shared machines give false numbers |
 | macOS behaviour | the Mac | the others are Linux |
 
 A gate that decides a merge runs on `latchkey`, on a new pool, or with
@@ -84,7 +84,11 @@ herdhost pool up shards 8 --spot --hours 2
 - Each checkout gets its own workspace, named after its directory. Two jobs in
   one workspace wait for each other.
 - A machine runs one job per 8 CPUs; others wait. `HERDHOST_SLOTS` in the
-  worker's login environment changes that. For timings, use a machine alone.
+  worker's login environment changes that.
+- `--exclusive` is for timings: the job waits until all others have ended, and
+  later ones wait for it. Build in an ordinary job with the same `--workspace`
+  first, so that nobody waits for a compiler. It cannot see work that was
+  started without `herdhost job`.
 - Large builds wait for the disk before they run out of CPUs: many test programs
   are linked at once. A job on a worker therefore builds with
   `CARGO_BUILD_JOBS=8`, its share of the CPUs, and without debug information.
