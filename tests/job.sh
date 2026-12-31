@@ -143,6 +143,14 @@ check "... and the log is whole" 0 bash -c "grep -c '^line' '$(latest)shard-1/lo
 check "--detach returns the job's name" 0 herdhost job run --on box --detach -- 'sleep 2; exit 3'
 detached="$(grep -E '^job-' "$work/output")"
 check "... and wait gives its verdict" 1 herdhost job wait "$detached"
+check "... and gives it again when asked again" 1 herdhost job wait "$detached"
+check "another job is detached" 0 herdhost job run --on box --detach -- 'for i in 1 2 3; do echo "line $i"; sleep 1; done'
+detached="$(grep -E '^job-' "$work/output")"
+herdhost job wait "$detached" >/dev/null 2>&1 &
+first_wait=$!
+check "two waits for one job both give its verdict" 0 herdhost job wait "$detached"
+check "... the first one too" 0 wait "$first_wait"
+check "... and the log is not written twice" 0 bash -c "grep -c '^line' '$(latest)shard-1/log' | grep -qx 3"
 check "a job to cancel starts" 0 herdhost job run --on box --detach -- 'sleep 300'
 detached="$(grep -E '^job-' "$work/output")"
 sleep 2

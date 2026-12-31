@@ -335,6 +335,8 @@ job_run() {
 
 follow_job() {
   local shard
+  become_only_follower
+  if [ -f "$job_dir/job.json" ]; then finish_job; return; fi
   if [ "$JOB_SHARDS" -eq 1 ] && [ -t 1 ]; then
     : >>"$job_dir/shard-1/log"
     tail -n +1 -f "$job_dir/shard-1/log" > >(sed '/^herdhost-results .* begin /,/^herdhost-results .* end/d') &
@@ -354,6 +356,18 @@ job_wait() {
   [ $# -eq 1 ] || die "job wait needs one job" "$EXIT_USAGE"
   load_job "$1"
   follow_job
+}
+
+# Two processes following one job would write its log twice. The later one
+# waits; if the first was killed, the later one takes over.
+become_only_follower() {
+  local lock="$job_dir/follower" owner
+  while ! (set -o noclobber && echo "$$" >"$lock") 2>/dev/null; do
+    owner="$(cat "$lock" 2>/dev/null || true)"
+    if [ -n "$owner" ] && ! kill -0 "$owner" 2>/dev/null; then rm -f "$lock"; else sleep 1; fi
+  done
+  # shellcheck disable=SC2064 # the path of this job, not of a later one
+  trap "rm -f '$lock'" EXIT
 }
 
 job_cancel() {
