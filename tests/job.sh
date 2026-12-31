@@ -165,11 +165,22 @@ herdhost job wait "$early" >/dev/null 2>&1; herdhost job wait "$alone" >/dev/nul
 at() { cat "$HERDHOST_JOBS_DIR/$1/shard-1/results/$2"; }
 check "the exclusive job started after the running one ended" 0 test "$(at "$alone" start)" -gt "$(at "$early" end)"
 check "... and the later one after the exclusive one" 0 test "$(at "$late" start)" -gt "$(at "$alone" end)"
+check "a long job is running" 0 herdhost job run --on box --workspace early --detach -- 'sleep 20'
+early="$(grep -E '^job-' "$work/output")"
+until grep -q '^commit:' "$FAKE_ROOT/box/herdhost/runs/$early/shard-1/log" 2>/dev/null; do sleep 0.2; done
+HERDHOST_EXCLUSIVE_WAIT_SECONDS=3 check "an exclusive job that waits too long is no verdict" 75 herdhost job run --on box --workspace alone --exclusive -- true
+check "... names the job it waited for" 0 grep -q "still running: $early (" "$(latest)shard-1/log"
+check "... and lets later jobs in at once" 0 herdhost job run --on box --workspace late -- true
+check "... while the long one still runs" 0 test ! -e "$FAKE_ROOT/box/herdhost/runs/$early/shard-1/exit"
+herdhost job cancel "$early" >/dev/null 2>&1 || true
 unset HERDHOST_SLOTS
 check "--exclusive is refused on Latchkey" 64 herdhost job run --on latchkey --exclusive -- true
 check "every shard runs once with its own number" 0 herdhost job run --on box --shards 3 -- 'echo "$HERDHOST_SHARD/$HERDHOST_SHARDS" >"$HERDHOST_RESULTS/n"'
 check "... and is recorded" 0 bash -c "cat '$(latest)'shard-*/results/n | sort | paste -sd, | grep -qx 1/3,2/3,3/3"
 check "one failed shard fails the job" 1 herdhost job run --on box --shards 3 -- '[ "$HERDHOST_SHARD" != 2 ]'
+echo 'sleep 4' >"$FAKE_ROOT/box/.bash_profile"
+check "a job on a machine that is slow to start it is not given up" 0 herdhost job run --on box -- 'sleep 3'
+rm "$FAKE_ROOT/box/.bash_profile"
 touch "$FAKE_ROOT/slow-log"
 check "a log that arrives late is still complete" 0 herdhost job run --on box -- 'echo the end'
 check "... to its last line" 0 grep -q "^the end" "$(latest)shard-1/log"

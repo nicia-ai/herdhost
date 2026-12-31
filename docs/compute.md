@@ -86,9 +86,12 @@ herdhost pool up shards 8 --spot --hours 2
 - A machine runs one job per 8 CPUs; others wait. `HERDHOST_SLOTS` in the
   worker's login environment changes that.
 - `--exclusive` is for timings: the job waits until all others have ended, and
-  later ones wait for it. Build in an ordinary job with the same `--workspace`
-  first, so that nobody waits for a compiler. It cannot see work that was
-  started without `herdhost job`.
+  later ones wait for it. If the machine is not free within 15 minutes it gives
+  up without a verdict and names the jobs that still run. Build in an ordinary
+  job with the same `--workspace` first, so that nobody waits for a compiler. It
+  cannot see work that was started without `herdhost job`.
+- Keep a job under 15 minutes where you can, and split a long series into
+  several jobs: a timing job only gets the machine once the others have ended.
 - Large builds wait for the disk before they run out of CPUs: many test programs
   are linked at once. A job on a worker therefore builds with
   `CARGO_BUILD_JOBS=8`, its share of the CPUs, and without debug information.

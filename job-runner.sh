@@ -16,6 +16,7 @@ readonly job_dir
 readonly EXIT_SETUP=70
 readonly KILL_GRACE=30s
 readonly CPUS_PER_SLOT=8
+readonly EXCLUSIVE_WAIT_SECONDS="${HERDHOST_EXCLUSIVE_WAIT_SECONDS:-900}"
 readonly START_FREE_GIB="${HERDHOST_START_FREE_GIB:-40}"
 readonly LOW_DISK_GIB="${HERDHOST_LOW_DISK_GIB:-20}"
 readonly DISK_CHECK_SECONDS="${HERDHOST_DISK_CHECK_SECONDS:-10}"
@@ -81,15 +82,30 @@ take_slot() {
   done
 }
 
+# Names the jobs that run now, with the time since they started.
+running_jobs() {
+  local running
+  for running in "$HOME"/herdhost/runs/*/shard-*; do
+    [ ! -e "$running/exit" ] && grep -qs '^commit:' "$running/log" && kill -0 "$(cat "$running/pid")" 2>/dev/null || continue
+    printf '%s (%s min) ' "$(basename "${running%/*}")" "$((($(date +%s) - $(stat -c %Y "$running/pid")) / 60))"
+  done
+}
+
 # Closes the door to later jobs, waits until the running ones have ended, and
-# holds the door until this process ends.
+# holds the door until this process ends. Gives up when they take too long:
+# every later job is waiting too.
 take_machine() {
-  local slots slot
+  local slots slot deadline
   slots="$(slot_count)"
   exec 6>"$locks_dir/door"
   flock 6
+  deadline=$((SECONDS + EXCLUSIVE_WAIT_SECONDS))
   for ((slot = 1; slot <= slots; slot++)); do
-    flock "$locks_dir/slot-$slot" true
+    until flock -n "$locks_dir/slot-$slot" true; do
+      [ "$SECONDS" -lt "$deadline" ] ||
+        fail_setup "the machine was not free within $((EXCLUSIVE_WAIT_SECONDS / 60)) minutes; still running: $(running_jobs)"
+      sleep 2
+    done
   done
 }
 

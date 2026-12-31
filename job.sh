@@ -11,6 +11,7 @@ readonly DEFAULT_TIMEOUT_MINUTES=60
 readonly LATCHKEY_MAX_MINUTES=180
 readonly LATCHKEY_SETUP_MINUTES=5
 readonly RECONNECT_SECONDS=600
+readonly START_SECONDS=60
 readonly REMOTE_KEEP_DAYS=7
 readonly FAILURE_LINES=40
 readonly REMOTE_JOB_GONE=4
@@ -35,7 +36,8 @@ usage: herdhost job run --on <target> [options] -- <command>
                          (default: the name of this checkout's directory)
             --fresh      workers: remove kept build output first
             --exclusive  workers: for timings. Wait until every other job on the
-                         machine has ended; later jobs wait for this one
+                         machine has ended; later jobs wait for this one.
+                         Gives up after 15 minutes (exit 75)
             --size       latchkey: small, medium, large (default) or xlarge
             --budget     latchkey: stop a shard once it has cost this many dollars
             --detach     start the job, print its name and return
@@ -116,6 +118,7 @@ follow_worker() {
     status=0
     quiet_ssh "$host" "cd $remote || exit $REMOTE_JOB_GONE
       tail -c +$((received + 1)) -f log & follower=\$!
+      for _ in \$(seq $START_SECONDS); do [ ! -s pid ] || break; sleep 1; done
       while [ ! -s exit ]; do
         kill -0 \"\$(cat pid 2>/dev/null)\" 2>/dev/null || { sleep 2; [ -s exit ] || { kill \$follower; exit $REMOTE_JOB_GONE; }; }
         sleep 1
