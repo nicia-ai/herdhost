@@ -78,13 +78,17 @@ herdhost pool up shards 8 --spot --hours 2
 ```
 
 - A kept pool stops after 30 minutes without a job or an SSH session, after 12
-  hours at a time, and will not start past its monthly hours (90). Its disk is
+  hours at a time, and will not start past its monthly hours (80). Its disk is
   billed while it is stopped. `pool down` deletes it. The monthly count starts
   again if the pool is made again, so also set an AWS budget alert.
 - Each checkout gets its own workspace, named after its directory. Two jobs in
   one workspace wait for each other.
 - A machine runs one job per 8 CPUs; others wait. `HERDHOST_SLOTS` in the
   worker's login environment changes that. For timings, use a machine alone.
+- Large builds wait for the disk before they run out of CPUs: many test programs
+  are linked at once. Workers get 500 MiB/s, and it helps to set
+  `CARGO_PROFILE_DEV_DEBUG=0` and `CARGO_PROFILE_DEV_STRIP=symbols` (and the
+  same for `TEST`). `cat /proc/pressure/io` shows whether a build waits.
 - Compiled Rust crates are shared between workspaces through sccache.
 
 ## Latchkey

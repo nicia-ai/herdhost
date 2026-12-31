@@ -8,10 +8,11 @@ readonly EXPIRES_TAG=herdhost:expires
 readonly DEFAULT_INSTANCE_TYPE=c7i.4xlarge
 readonly DEFAULT_HOURS=4
 readonly DEFAULT_DISK_GIB=60
+readonly DISK_MIB_PER_SECOND=500 # the default 125 leaves linkers waiting
 readonly KEPT_HOURS=12
 readonly KEPT_DISK_GIB=200
 readonly KEPT_IDLE_MINUTES=30
-readonly KEPT_MONTHLY_HOURS=90
+readonly KEPT_MONTHLY_HOURS=80
 readonly MIN_START_MINUTES=15
 readonly MAX_WORKERS=99
 readonly MAX_HOURS=72
@@ -25,7 +26,7 @@ pool_usage() {
 usage: herdhost pool up <pool> <count> [--key <public-key>] [--agent-key <public-key>]...
                         [--type c7i.4xlarge] [--spot] [--hours 4] [--disk-gib 60]
                         [--subnet <subnet-id>] [--allow <cidr>]...
-                        [--keep [--idle-minutes 30] [--monthly-hours 90]]
+                        [--keep [--idle-minutes 30] [--monthly-hours 80]]
        herdhost pool start <pool>
        herdhost pool stop <pool>
        herdhost pool list
@@ -228,7 +229,7 @@ pool_up() {
   instances="$(aws_text ec2 run-instances --image-id "$image" --instance-type "$instance_type" \
     --count "$count" \
     --network-interfaces "DeviceIndex=0,SubnetId=$subnet,Groups=$group,AssociatePublicIpAddress=true,DeleteOnTermination=true" \
-    --block-device-mappings "DeviceName=$root_device,Ebs={VolumeSize=$disk_gib,VolumeType=gp3,DeleteOnTermination=true}" \
+    --block-device-mappings "DeviceName=$root_device,Ebs={VolumeSize=$disk_gib,VolumeType=gp3,Throughput=$DISK_MIB_PER_SECOND,DeleteOnTermination=true}" \
     --instance-initiated-shutdown-behavior "$on_shutdown" \
     --metadata-options HttpTokens=required \
     --user-data "file://$user_data" \
