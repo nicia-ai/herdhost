@@ -1,0 +1,201 @@
+#!/usr/bin/env bash
+# `herdhost job` end to end in about a minute, with stand-ins for ssh and
+# latchkey: every job really runs, on this machine. The runner needs Linux, so
+# elsewhere this starts itself in a container.
+#
+#   tests/job.sh [workers|latchkey|usage]    # default: all, at the same time
+set -euo pipefail
+
+repo_dir="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+if [ "$(uname)" != Linux ]; then
+  image=herdhost-job-test
+  docker build -q -t "$image" - >/dev/null <<'DOCKERFILE'
+FROM debian:stable-slim
+RUN apt-get update -q && apt-get install -qy git jq openssl procps bsdextrautils >/dev/null
+DOCKERFILE
+  exec docker run --rm --init -v "$repo_dir:/herdhost:ro" "$image" /herdhost/tests/job.sh "$@"
+fi
+
+if [ $# -eq 0 ]; then
+  sections=(workers latchkey usage) pids=() status=0 logs="$(mktemp -d)"
+  for section in "${sections[@]}"; do
+    "$0" "$section" >"$logs/$section" 2>&1 &
+    pids+=($!)
+  done
+  for index in "${!sections[@]}"; do
+    wait "${pids[$index]}" || status=1
+    printf '%s\n' "${sections[$index]}"
+    cat "$logs/${sections[$index]}"
+  done
+  rm -rf "$logs"
+  exit "$status"
+fi
+
+work="$(mktemp -d)"
+export HOME="$work/laptop" HERDHOST_JOBS_DIR="$work/jobs" FAKE_ROOT="$work/remote"
+mkdir -p "$HOME" "$work/bin" "$FAKE_ROOT"
+export PATH="$work/bin:$PATH" GIT_CONFIG_GLOBAL="$work/gitconfig"
+git config --global user.name test
+git config --global user.email test@example.com
+git config --global init.defaultBranch main
+failures=0
+
+# ssh [options] <host> <command>: runs the command in that host's home.
+# While $FAKE_ROOT/<host>.cut exists, a log connection breaks after a second.
+cat >"$work/bin/ssh" <<'FAKE'
+#!/bin/bash
+while [ "${1#-}" != "$1" ]; do case "$1" in -o | -i | -p) shift 2 ;; *) shift ;; esac; done
+host="$1"; shift
+[ ! -e "$FAKE_ROOT/$host.down" ] || exit 255
+mkdir -p "$FAKE_ROOT/$host"; cd "$FAKE_ROOT/$host" || exit 255
+case "$*" in *"tail -c"*) if [ -e "$FAKE_ROOT/$host.cut" ]; then
+  rm "$FAKE_ROOT/$host.cut"; HOME="$PWD" timeout 1 bash -c "$*"; exit 255; fi ;; esac
+HOME="$PWD" exec bash -c "$*"
+FAKE
+# $FAKE_ROOT/latchkey-mode: rerun, cut or damage what comes back.
+cat >"$work/bin/latchkey" <<'FAKE'
+#!/bin/bash
+mode="$(cat "$FAKE_ROOT/latchkey-mode" 2>/dev/null)"
+case "$1" in
+  run)
+    shift
+    while [ "${1#--}" != "$1" ]; do
+      case "$1" in --quiet | --detach) ;; --context) context="$2"; shift ;; *) shift ;; esac; shift
+    done
+    id="cli-$RANDOM$RANDOM"; dir="$FAKE_ROOT/$id"; cp -r "$context" "$dir"
+    # The real upload holds back names that look like credentials.
+    find "$dir" \( -name '*.env' -o -name '.env*' -o -name '*.key' -o -name '*.pem' -o -name .npmrc \) -delete
+    ( cd "$dir"; mkdir home; export HOME="$dir/home"; bash -c "$*"; code=$?
+      if [ "$mode" = rerun ] && [ $code != 0 ]; then
+        echo "[latchkey] self-heal is running this step again, try 1 of 3"; rm -rf source; bash -c "$*"
+      elif [ "$mode" = silent-rerun ] && [ $code != 0 ]; then rm -rf source; bash -c "$*"; fi
+      touch done ) >"$dir.log" 2>&1 </dev/null &
+    echo "$id" ;;
+  logs)
+    until [ -e "$FAKE_ROOT/$2/done" ]; do sleep 0.2; done
+    case "$mode" in
+      cut) head -n 4 "$FAKE_ROOT/$2.log" ;;
+      damage) sed 's/^H4sI/AAAA/' "$FAKE_ROOT/$2.log" ;;
+      *) cat "$FAKE_ROOT/$2.log" ;;
+    esac ;;
+  status) echo '{}' ;;
+esac
+FAKE
+chmod +x "$work/bin/"*
+
+project="$work/demo"
+git init -q "$project"
+cd "$project"
+printf 'target/\n' >.gitignore
+echo one >file
+git add . && git commit -qm one
+first="$(git rev-parse HEAD)"
+echo two >file && git commit -qam two
+herdhost() { "$repo_dir/herdhost" "$@"; }
+
+check() {
+  local description="$1" expected="$2" actual=0
+  shift 2
+  # output_has reads what the check before it printed.
+  "$@" >"$work/current" 2>&1 || actual=$?
+  [ "$1" = output_has ] || cp "$work/current" "$work/output"
+  if [ "$actual" -eq "$expected" ]; then
+    printf 'ok    %s\n' "$description"
+  else
+    printf 'FAIL  %s: exit %s, expected %s\n%s\n' "$description" "$actual" "$expected" "$(sed 's/^/      /' "$work/current" | tail -n 25)"
+    failures=$((failures + 1))
+  fi
+}
+latest() { ls -td "$HERDHOST_JOBS_DIR"/*/ | head -n 1; }
+record() { jq -e "$1" "$(latest)job.json"; }
+output_has() { grep -q "$1" "$work/output"; }
+mode() { printf '%s' "$1" >"$FAKE_ROOT/latchkey-mode"; }
+locks_are_free() {
+  local lock
+  for lock in "$FAKE_ROOT"/box/herdhost/locks/*; do flock -n "$lock" true || return 1; done
+}
+
+test_workers() {
+check "a passing command exits 0" 0 herdhost job run --on box -- 'grep -q two file'
+check "the record names commit, machine and verdict" 0 record \
+  ".verdict == \"passed\" and .commit == \"$(git rev-parse HEAD)\" and .shards[0].machine == \"box\" and .shards[0].exit_code == 0"
+check "a failing command exits 1" 1 herdhost job run --on box -- 'echo the reason; exit 7'
+check "its real exit code is recorded" 0 record '.verdict == "failed" and .shards[0].exit_code == 7'
+check "a failure in a pipe counts" 1 herdhost job run --on box -- 'false | true'
+check "a command that exits 75 is a failure, not a missing verdict" 1 herdhost job run --on box -- 'exit 75'
+check "--commit runs that commit" 0 herdhost job run --on box --commit "$first" -- 'grep -q one file && git log -1 --format=%s | grep -qx one'
+echo dirty >file
+check "uncommitted work is not sent" 0 herdhost job run --on box -- 'grep -q two file'
+git checkout -q file
+check "build output is kept between jobs" 0 herdhost job run --on box -- 'mkdir -p target && touch target/kept'
+check "... and visible to the next job" 0 herdhost job run --on box -- 'test -e target/kept'
+check "leftover untracked files are not" 0 herdhost job run --on box -- 'touch stray; echo changed >file'
+check "... and tracked files are restored" 0 herdhost job run --on box -- 'test ! -e stray && grep -q two file'
+check "--fresh removes build output" 0 herdhost job run --on box --fresh -- 'test ! -e target/kept'
+check "result files come back" 0 herdhost job run --on box -- 'echo 42 >"$HERDHOST_RESULTS/answer"'
+check "... with their content" 0 grep -qx 42 "$(latest)shard-1/results/answer"
+check "every shard runs once with its own number" 0 herdhost job run --on box --shards 3 -- 'echo "$HERDHOST_SHARD/$HERDHOST_SHARDS" >"$HERDHOST_RESULTS/n"'
+check "... and is recorded" 0 bash -c "cat '$(latest)'shard-*/results/n | sort | paste -sd, | grep -qx 1/3,2/3,3/3"
+check "one failed shard fails the job" 1 herdhost job run --on box --shards 3 -- '[ "$HERDHOST_SHARD" != 2 ]'
+touch "$FAKE_ROOT/box.cut"
+check "a lost connection does not lose or rerun the job" 0 herdhost job run --on box -- 'for i in 1 2 3 4; do echo "line $i"; sleep 1; done'
+check "... and the log is whole" 0 bash -c "grep -c '^line' '$(latest)shard-1/log' | grep -qx 4"
+check "--detach returns the job's name" 0 herdhost job run --on box --detach -- 'sleep 2; exit 3'
+detached="$(grep -E '^job-' "$work/output")"
+check "... and wait gives its verdict" 1 herdhost job wait "$detached"
+check "a job to cancel starts" 0 herdhost job run --on box --detach -- 'sleep 300'
+detached="$(grep -E '^job-' "$work/output")"
+sleep 2
+check "cancel stops it" 0 herdhost job cancel "$detached"
+check "... which is no verdict" 75 herdhost job wait "$detached"
+check "... and nothing of it still runs" 1 pgrep -f 'sleep 300'
+check "no lock is held after the jobs" 0 locks_are_free
+# A login shell resets PATH, so the fake compiler is a function there.
+echo 'rustc() { echo "rustc 1.100.1 (test)"; }; export -f rustc' >"$FAKE_ROOT/box/.bash_profile"
+printf '[toolchain]\nchannel = "1.100.1"\n' >rust-toolchain.toml && git add . && git commit -qm pin
+check "the pinned Rust version is accepted" 0 herdhost job run --on box -- true
+printf '[toolchain]\nchannel = "1.99.0"\n' >rust-toolchain.toml && git commit -qam pin
+check "another Rust version is no verdict" 75 herdhost job run --on box -- true
+touch "$FAKE_ROOT/gone.down"
+check "an unreachable worker is no verdict" 75 herdhost job run --on gone -- true
+mkdir -p "$FAKE_ROOT/box/herdhost/repos"
+check "list shows the jobs" 0 bash -c "'$repo_dir/herdhost' job list | grep -q failed"
+}
+
+test_latchkey() {
+check "a repository must opt in" 1 herdhost job run --on latchkey -- true
+git config herdhost.latchkey true
+check "a passing command exits 0, with git history" 0 herdhost job run --on latchkey -- 'grep -q two file && [ "$(git rev-list --count HEAD)" = 2 ]'
+check "a failing command exits 1" 1 herdhost job run --on latchkey -- 'exit 9'
+check "its real exit code is recorded" 0 record '.shards[0].exit_code == 9'
+check "result files travel in the log" 0 herdhost job run --on latchkey --shards 2 -- 'head -c 200000 /dev/urandom >"$HERDHOST_RESULTS/data"; sha256sum <"$HERDHOST_RESULTS/data"'
+check "... unchanged" 0 bash -c "cd '$(latest)shard-2' && grep -qF \"\$(sha256sum <results/data)\" log"
+check "... and are taken out of it" 1 grep -q '^herdhost-results' "$(latest)shard-2/log"
+mode damage
+check "damaged result files are no verdict" 75 herdhost job run --on latchkey -- 'echo 1 >"$HERDHOST_RESULTS/x"'
+mode cut
+check "a log without its end is no verdict" 75 herdhost job run --on latchkey -- true
+mode rerun
+check "a self-heal rerun is no verdict, even when it passes" 75 herdhost job run --on latchkey -- 'test -e ../again || { touch ../again; false; }'
+check "... and says why" 0 output_has 'self-heal'
+mode silent-rerun
+check "a rerun without a message is no verdict either" 75 herdhost job run --on latchkey -- 'test -e ../again || { touch ../again; false; }'
+mode ""
+echo 'auto-install-peers=false' >.npmrc && git add .npmrc && git commit -qm npmrc
+check "a file that looks like a credential stops the upload" 1 herdhost job run --on latchkey -- true
+check "... and is named" 0 output_has '^\.npmrc$'
+git config --add herdhost.allowFile .npmrc
+check "a file the owner allowed is sent" 0 herdhost job run --on latchkey -- 'test -e .npmrc'
+}
+
+test_usage() {
+check "a missing target is a usage error" 64 herdhost job run -- true
+check "a missing command is a usage error" 64 herdhost job run --on box
+check "an unknown commit is a usage error" 64 herdhost job run --on box --commit nope -- true
+}
+
+"test_$1"
+rm -rf "$work"
+echo
+[ "$failures" -eq 0 ] || { echo "$failures check(s) failed"; exit 1; }
+echo "all checks passed"

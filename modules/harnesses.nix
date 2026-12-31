@@ -50,7 +50,7 @@ let
     permissions.deny = map (command: "command(${command})") deniedCommands;
   };
 in
-{
+lib.mkIf config.herdhost.harnesses {
   environment.systemPackages = [
     agents.antigravity-cli
     agents.claude-code

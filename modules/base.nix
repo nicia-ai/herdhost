@@ -18,7 +18,7 @@ in
     isNormalUser = true;
     uid = 1000;
     linger = true;
-    openssh.authorizedKeys.keys = cfg.authorizedKeys;
+    openssh.authorizedKeys.keys = cfg.authorizedKeys ++ cfg.extraAgentKeys;
   };
 
   security.sudo.wheelNeedsPassword = false;

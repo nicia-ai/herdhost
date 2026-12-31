@@ -72,6 +72,48 @@ Sessions keep running on the host when you disconnect.
 `flake.lock`, to your own copy of this repository. If an update misbehaves,
 `ssh admin@mybox sudo nixos-rebuild switch --rollback` undoes it.
 
+## Workers for agents
+
+When an agent needs more machines, such as test shards or benchmarks,
+`herdhost pool` launches temporary EC2 instances with the same tools and no
+harnesses, and terminates them after `--hours`. It uses the AWS CLI's
+profile and region.
+
+```sh
+./herdhost pool up shards 8 --spot --hours 4 \
+  --agent-key agent-host.pub --allow 203.0.113.7/32
+./herdhost pool list
+./herdhost pool down shards
+```
+
+`--agent-key` and `--allow` let another host's `agent` account in, without
+sudo. Include `pools/shards/ssh_config` from that host's `~/.ssh/config` to
+reach the workers as `shards-01` to `shards-08`. Spot workers cost less and
+can be reclaimed with two minutes' notice: give them work that can be rerun.
+
+Add `--keep` for a warm builder: it stops when idle and keeps its build output
+for `herdhost pool start`.
+
+`herdhost job` runs a command on one exact commit, on those workers or on
+[Latchkey](https://latchkey.dev), and brings back a verdict, the log and result
+files:
+
+```sh
+./herdhost job run --on builder -- 'cargo test'
+./herdhost job run --on latchkey --shards 8 -- './scripts/gate.sh'
+```
+
+[docs/compute.md](docs/compute.md) says which work goes where and how to set up
+a project. To let your agents use it, link the command and the skill. Codex,
+Antigravity, OpenCode and pi read `~/.agents/skills`; Claude Code reads its own
+folder:
+
+```sh
+ln -s "$PWD/herdhost" ~/.local/bin/herdhost
+ln -s "$PWD/skills/herdhost-compute" ~/.agents/skills/herdhost-compute
+ln -s ~/.agents/skills/herdhost-compute ~/.claude/skills/herdhost-compute
+```
+
 ## What you get
 
 - **Two accounts.** `agent` runs the harnesses and has no sudo. `admin` has
@@ -95,6 +137,7 @@ and its binary cache, which the host is configured to trust.
 ```sh
 nix flake check --no-build --all-systems   # evaluates both architectures
 tests/e2e.sh                               # provisions a real Ubuntu VM in QEMU
+tests/job.sh                               # herdhost job, in a container (about a minute)
 ```
 
 ## License

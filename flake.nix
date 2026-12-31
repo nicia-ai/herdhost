@@ -23,9 +23,23 @@
     let
       inherit (nixpkgs) lib;
 
-      hostNames = map (lib.removeSuffix ".nix") (
-        builtins.filter (lib.hasSuffix ".nix") (builtins.attrNames (builtins.readDir ./hosts))
-      );
+      nixFilesIn =
+        directory:
+        lib.optionalAttrs (builtins.pathExists directory) (
+          lib.mapAttrs' (file: _: lib.nameValuePair (lib.removeSuffix ".nix" file) (directory + "/${file}")) (
+            lib.filterAttrs (file: type: type == "regular" && lib.hasSuffix ".nix" file) (
+              builtins.readDir directory
+            )
+          )
+        );
+
+      # Workers of `herdhost pool` live in pools/<pool>/, beside the pool.nix
+      # they share. The folder is not committed: pools are temporary.
+      poolWorkers = lib.concatMapAttrs (
+        pool: type: lib.optionalAttrs (type == "directory") (removeAttrs (nixFilesIn (./pools + "/${pool}")) [ "pool" ])
+      ) (lib.optionalAttrs (builtins.pathExists ./pools) (builtins.readDir ./pools));
+
+      hostFiles = nixFilesIn ./hosts // poolWorkers;
 
       mkHost =
         modules:
@@ -42,13 +56,13 @@
         _module.args = { inherit inputs; };
       };
 
-      nixosConfigurations = lib.genAttrs hostNames (
-        name:
+      nixosConfigurations = lib.mapAttrs (
+        name: file:
         mkHost [
           { networking.hostName = name; }
-          (./hosts + "/${name}.nix")
+          file
         ]
-      );
+      ) hostFiles;
 
       packages = lib.mapAttrs (_: packages: {
         inherit (packages) nixos-anywhere;

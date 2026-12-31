@@ -3,7 +3,7 @@
 set -euo pipefail
 
 # Physical path: Nix refuses a flake reached through a symlink.
-repo_dir="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd -P)"
+repo_dir="$(cd "$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")" && pwd -P)"
 readonly repo_dir
 readonly flake="path:$repo_dir"
 readonly ssh_config="${HERDHOST_SSH_CONFIG:-$HOME/.ssh/config}"
@@ -20,11 +20,15 @@ usage() {
 usage: herdhost provision <name> <user@address> [-i <private-key>] [--yes]
        herdhost deploy <name>
        herdhost update <name>
+       herdhost pool up|start|stop|list|down ...
+       herdhost job run|wait|cancel|list ...
 
   provision  ERASE a fresh Linux machine, install NixOS and the coding
              harnesses, and set up `ssh <name>` and `herdr --remote <name>`
   deploy     apply changes in this checkout to a provisioned host
   update     move to the latest harnesses, tools and OS patches, then deploy
+  pool       launch temporary EC2 workers for agents' jobs: herdhost pool help
+  job        run a command on one commit, on workers or Latchkey: herdhost job help
 USAGE
 }
 
@@ -41,20 +45,32 @@ require_name() {
     die "host name must be lowercase letters, digits and dashes: '$1'" "$EXIT_USAGE"
 }
 
+# Pool workers live in pools/<pool>/, everything else in hosts/.
+host_file() {
+  local pool="$1" name="$2"
+  if [ -n "$pool" ]; then
+    printf '%s/pools/%s/%s.nix\n' "$repo_dir" "$pool" "$name"
+  else
+    printf '%s/hosts/%s.nix\n' "$repo_dir" "$name"
+  fi
+}
+
 require_host() {
   require_name "$1"
-  [ -f "$repo_dir/hosts/$1.nix" ] || die "no hosts/$1.nix -- provision it first"
+  [ -f "$(host_file "" "$1")" ] || compgen -G "$repo_dir/pools/*/$1.nix" >/dev/null ||
+    die "no hosts/$1.nix -- provision it first"
 }
 
 # Print every value of one fact from detect-host.sh's output.
 fact() { sed -n "s/^$1=//p" <<<"$facts"; }
 
 write_host_file() {
-  local host_file="$1" serial_unit=0
+  local host_file="$1" pool="$2" serial_unit=0
   # Dedicated servers: OVH's Serial-over-LAN console is the second port.
   [ "$(fact virtualization)" != none ] || serial_unit=1
   {
     printf '# Any NixOS option can be added here: https://search.nixos.org/options\n{\n'
+    [ -z "$pool" ] || printf '  imports = [ ./pool.nix ];\n\n'
     printf '  nixpkgs.hostPlatform = "%s-linux";\n\n  herdhost = {\n' "$(fact architecture)"
     printf '    disk = "%s";\n    grubSerialUnit = %s;\n' "$(fact disk)" "$serial_unit"
     printf '    authorizedKeys = [\n'
@@ -90,26 +106,33 @@ write_ssh_entry() {
 
 report_versions() {
   # shellcheck disable=SC2016 # expands on the host
-  ssh -o BatchMode=yes "$1" 'for harness in claude codex opencode agy herdr; do
-    printf "%-9s %s\n" "$harness" "$("$harness" --version 2>/dev/null | head -n 1)"
+  ssh -o BatchMode=yes "$1" 'for tool in claude codex opencode agy herdr node pnpm podman; do
+    command -v "$tool" >/dev/null || continue
+    printf "%-9s %s\n" "$tool" "$("$tool" --version 2>/dev/null | head -n 1)"
   done'
 }
 
+# usage: wait_for_host <host> [ssh option]...
 wait_for_host() {
   local deadline=$((SECONDS + BOOT_TIMEOUT_SECONDS))
-  until ssh -o BatchMode=yes -o ConnectTimeout=5 "$1" true 2>/dev/null; do
+  until ssh -o BatchMode=yes -o ConnectTimeout=5 -o StrictHostKeyChecking=accept-new "${@:2}" "$1" true 2>/dev/null; do
     [ "$SECONDS" -lt "$deadline" ] || die "$1 did not come back over SSH -- check its console, then try: ssh $1"
     sleep 5
   done
 }
 
 provision() {
-  local name="" target="" identity="" confirmed=no
+  local name="" target="" identity="" confirmed=no pool=""
   while [ $# -gt 0 ]; do
     case "$1" in
       -i)
         [ $# -ge 2 ] || die "-i needs a private key file" "$EXIT_USAGE"
         identity="$2"
+        shift
+        ;;
+      --pool) # used by `herdhost pool up`
+        [ $# -ge 2 ] || die "--pool needs a pool name" "$EXIT_USAGE"
+        pool="$2"
         shift
         ;;
       --yes) confirmed=yes ;;
@@ -143,18 +166,19 @@ provision() {
     die "$target's disk is $(fact disk_gib) GiB; at least 20 GB is needed (40 GB recommended)"
   [ -n "$(fact authorized_key)" ] || die "found no usable public key in $target's authorized_keys"
 
-  local host_file="$repo_dir/hosts/$name.nix"
+  local host_file
+  host_file="$(host_file "$pool" "$name")"
   if [ -f "$host_file" ]; then
-    step "Using the existing hosts/$name.nix"
+    step "Using the existing ${host_file#"$repo_dir/"}"
   else
-    write_host_file "$host_file"
-    step "Wrote hosts/$name.nix"
+    write_host_file "$host_file" "$pool"
+    step "Wrote ${host_file#"$repo_dir/"}"
   fi
   local disk
   disk="$(run_nix eval --raw "$flake#nixosConfigurations.$name.config.herdhost.disk")"
   # shellcheck disable=SC2029 # the disk path is meant to expand here
   ssh "${ssh_options[@]}" "$target" "test -b '$disk'" ||
-    die "hosts/$name.nix installs to $disk, which $target does not have -- fix or delete that file"
+    die "${host_file#"$repo_dir/"} installs to $disk, which $target does not have -- fix or delete that file"
 
   if [ "$confirmed" = no ]; then
     local answer
@@ -179,7 +203,11 @@ provision() {
   step "Waiting for $name to boot"
   wait_for_host "$name"
   report_versions "$name"
-  step "Ready. Log in to your harnesses (see README), then: herdr --remote $name"
+  if [ -n "$pool" ]; then
+    step "Ready: ssh $name"
+  else
+    step "Ready. Log in to your harnesses (see README), then: herdr --remote $name"
+  fi
 }
 
 deploy() {
@@ -222,9 +250,20 @@ shift
 case "$command" in
   -h | --help | help) usage; exit 0 ;;
   provision | deploy | update) ;;
+  pool)
+    # shellcheck source=pool.sh
+    . "$repo_dir/pool.sh"
+    ;;
+  job)
+    # shellcheck source=job.sh
+    . "$repo_dir/job.sh"
+    ;;
   *) usage >&2; die "unknown command: $command" "$EXIT_USAGE" ;;
 esac
-for dependency in nix ssh; do
+dependencies=(ssh)
+[ "$command" = job ] || dependencies+=(nix) # agents that only run jobs need no Nix
+for dependency in "${dependencies[@]}"; do
   command -v "$dependency" >/dev/null || die "$dependency is not installed"
 done
-"$command" "$@"
+# One line, so that editing this file cannot change a run in progress.
+{ "$command" "$@"; exit; }

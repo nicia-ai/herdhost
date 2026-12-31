@@ -1,0 +1,108 @@
+# Compute for agents
+
+How projects here give agents more compute than one laptop has. Agents stay
+where they are. Only the work moves, one commit at a time.
+
+```sh
+herdhost job run --on builder -- 'cargo test -p my-crate'
+herdhost job run --on latchkey --shards 8 --name gate -- './scripts/gate.sh'
+```
+
+## Where work goes
+
+| Work | Target | Why |
+| --- | --- | --- |
+| Build, run a few tests, repeat | a kept pool (`builder`) | build output stays between jobs |
+| Full gates, many seeds, fault tests | `latchkey`, in shards | a new machine for every shard |
+| Many shards of a repository that may not leave our account | a temporary pool | same command, our own machines |
+| Benchmarks and timings | a pool of one that nothing else uses | shared machines give false numbers |
+| macOS behaviour | the Mac | the others are Linux |
+
+A gate that decides a merge runs on `latchkey`, on a new pool, or with
+`--fresh`. A kept workspace holds ignored files from earlier jobs, and those
+can make a broken commit pass.
+
+## What a job promises
+
+- **One exact commit.** Uncommitted work is never sent. The runner checks that
+  the workspace is that commit and unchanged before it starts.
+- **One run.** Nothing is retried. A start line and an exit line must each
+  appear exactly once in the log; otherwise there is no verdict. This also
+  catches a service that reruns a failed step.
+- **Three outcomes.** `0` passed, `1` failed, `75` no verdict: the machine, the
+  network or the service failed. Never report 75 as a pass or as a failure of
+  the code. The command's own exit code is in the record.
+- **A record.** `~/.local/state/herdhost/jobs/<job>/` holds `job.json` (commit,
+  command, machine, verdict per shard), each log, and the files the command
+  wrote to `$HERDHOST_RESULTS`.
+
+A lost connection does not stop a job: `herdhost job wait <job>` continues.
+
+## Roles
+
+| Role | Does |
+| --- | --- |
+| Implementer or reviewer | `herdhost job run`, and reads `job.json` |
+| Orchestrator | chooses target, shards and budget; never repeats a failed job until it passes |
+| Compute agent | `herdhost pool ...`, budgets, clean-up |
+
+`herdhost job` is a script on purpose. An agent between the caller and the
+machine adds waiting and can report a result wrongly. Only pools need judgement
+and cloud credentials, and only the compute agent holds those.
+
+## Set up a project
+
+1. Make the test command shardable. Read `$HERDHOST_SHARD` (from 1) and
+   `$HERDHOST_SHARDS`; `cargo nextest run --partition count:$HERDHOST_SHARD/$HERDHOST_SHARDS`
+   and `vitest --shard=$HERDHOST_SHARD/$HERDHOST_SHARDS` do so directly.
+2. Pin tools in the repository, and install missing ones in a set-up script the
+   command calls first. A Latchkey machine is a plain Ubuntu 24.04.
+3. Check that every test ran: sum the counts of all shards and compare with the
+   expected number. A filter that matches nothing also exits 0.
+4. For Latchkey, the repository's owner allows it once per clone:
+
+   ```sh
+   git config herdhost.latchkey true
+   git config --add herdhost.allowFile packages/worker/.npmrc   # committed, holds no secret
+   ```
+
+## Workers
+
+`herdhost pool up` makes them; see `herdhost pool help`.
+
+```sh
+export AWS_PROFILE=<profile>
+herdhost pool up builder 1 --keep --type c7i.8xlarge
+herdhost pool start builder        # after it stopped
+herdhost pool up shards 8 --spot --hours 2
+```
+
+- A kept pool stops after 30 minutes without a job or an SSH session, after 12
+  hours at a time, and will not start past its monthly hours (90). Its disk is
+  billed while it is stopped. `pool down` deletes it. The monthly count starts
+  again if the pool is made again, so also set an AWS budget alert.
+- Each checkout gets its own workspace, named after its directory. Two jobs in
+  one workspace wait for each other.
+- A machine runs one job per 8 CPUs; others wait. `HERDHOST_SLOTS` in the
+  worker's login environment changes that. For timings, use a machine alone.
+- Compiled Rust crates are shared between workspaces through sccache.
+
+## Latchkey
+
+- **Turn self-heal off for the workspace.** It can rerun a failed step and turn
+  it green, and it sends output and parts of files to an AI provider. If it acts
+  anyway, the job has no verdict.
+- The commit travels as a git bundle with its full history, because a plain
+  upload leaves out `.git` and applies ignore rules. Files deleted in later
+  commits are therefore included. The name check covers only the commit's own
+  files, not the history.
+- One-off jobs return only a log, so result files travel inside it: at most
+  8 MiB compressed per shard. Write reports there, not build output.
+- Limits: 180 minutes per job with set-up, 16 CPUs, Linux x86-64 only, and the
+  plan's number of jobs at once, shared by the whole workspace.
+- `--budget <dollars>` stops one shard at that cost. `--size` chooses the machine.
+
+## Secrets
+
+Commands and logs are stored. Never put a secret in a command. There is no
+option to pass one: give a worker a cloud role, or keep such tests elsewhere.
