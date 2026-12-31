@@ -205,6 +205,13 @@ sleep 2
 check "cancel stops it" 0 herdhost job cancel "$detached"
 check "... which is no verdict" 75 herdhost job wait "$detached"
 check "... and nothing of it still runs" 1 pgrep -f 'sleep 300'
+interrupted="$(cp -R "$HERDHOST_JOBS_DIR/$detached" "$HERDHOST_JOBS_DIR/job-interrupted" && echo job-interrupted)"
+rm -rf "$HERDHOST_JOBS_DIR/$interrupted"/{job.json,follower,shard-1/*}
+sed -i.bak "s/^JOB_ID=.*/JOB_ID=$interrupted/" "$HERDHOST_JOBS_DIR/$interrupted/job.settings"
+check "waiting for a job that never reached a machine is no verdict" 75 herdhost job wait "$interrupted"
+check "... and leaves it open" 1 test -e "$HERDHOST_JOBS_DIR/$interrupted/job.json"
+check "cancel closes it" 0 herdhost job cancel "$interrupted"
+check "... so that list no longer calls it unfinished" 0 bash -c "'$repo_dir/herdhost' job list | grep '$interrupted' | grep -q no-verdict"
 check "no lock is held after the jobs" 0 locks_are_free
 # A login shell resets PATH, so the fake compiler is a function there.
 echo 'rustc() { echo "rustc 1.100.1 (test)"; }; export -f rustc' >"$FAKE_ROOT/box/.bash_profile"

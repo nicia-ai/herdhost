@@ -98,6 +98,7 @@ start_on_workers() {
   done
   for ((shard = 1; shard <= JOB_SHARDS; shard++)); do
     host="${hosts[$(((shard - 1) % ${#hosts[@]}))]}"
+    [ ! -f "$job_dir/job.json" ] || die "$JOB_ID was cancelled before it started" "$EXIT_NO_VERDICT"
     printf '%s\n' "$host" >"$job_dir/shard-$shard/machine"
     # setsid: the job outlives this connection and can be stopped as a group.
     quiet_ssh "$host" "cd herdhost/runs/$JOB_ID && mkdir -p shard-$shard &&
@@ -217,6 +218,9 @@ cancel_latchkey() { latchkey cancel "$(cat "$job_dir/shard-$1/latchkey-id")"; }
 
 transport() { if [ "$JOB_TARGET" = "$LATCHKEY" ]; then echo latchkey; else echo worker; fi; }
 
+# The machine is written down before a shard starts, so without one nothing runs.
+has_machine() { [ -s "$job_dir/shard-$1/machine" ]; }
+
 count_lines() { grep -c "$1" "$2" 2>/dev/null || true; }
 
 # Prints "<verdict> <exit code or -> <reason>". One start and one exit line, or
@@ -224,7 +228,9 @@ count_lines() { grep -c "$1" "$2" 2>/dev/null || true; }
 judge_shard() {
   local shard="$1" directory="$job_dir/shard-$1" log="$job_dir/shard-$1/log" code
   local line="^herdhost-job $JOB_ID shard $shard"
-  if [ ! -s "$log" ]; then
+  if ! has_machine "$shard"; then
+    echo "no-verdict - its submission was interrupted before it reached a machine"
+  elif [ ! -s "$log" ]; then
     echo "no-verdict - no log came back"
   elif grep -q '^\[latchkey\] .*self-heal' "$log"; then
     echo "no-verdict - Latchkey self-heal changed or reran the job; turn it off for the workspace"
@@ -250,7 +256,7 @@ finish_job() {
   finished="$(now_utc)"
   for ((shard = 1; shard <= JOB_SHARDS; shard++)); do
     read -r verdict code reason <<<"$(judge_shard "$shard")"
-    shards="$(jq -c --argjson shard "$shard" --arg machine "$(cat "$job_dir/shard-$shard/machine")" \
+    shards="$(jq -c --argjson shard "$shard" --arg machine "$(cat "$job_dir/shard-$shard/machine" 2>/dev/null || true)" \
       --arg verdict "$verdict" --arg code "$code" --arg reason "$reason" \
       '. + [{shard: $shard, machine: $machine, verdict: $verdict,
              exit_code: ($code | tonumber? // null), reason: (if $reason == "-" then null else $reason end)}]' <<<"$shards")"
@@ -365,6 +371,8 @@ follow_job() {
 job_wait() {
   [ $# -eq 1 ] || die "job wait needs one job" "$EXIT_USAGE"
   load_job "$1"
+  has_machine 1 || [ -f "$job_dir/job.json" ] ||
+    die "$1 has not reached a machine; if its submission was interrupted, close it with: herdhost job cancel $1" "$EXIT_NO_VERDICT"
   follow_job
 }
 
@@ -384,7 +392,14 @@ job_cancel() {
   [ $# -eq 1 ] || die "job cancel needs one job" "$EXIT_USAGE"
   load_job "$1"
   local shard failed=no
-  for ((shard = 1; shard <= JOB_SHARDS; shard++)); do "cancel_$(transport)" "$shard" || failed=yes; done
+  if ! has_machine 1; then
+    [ -f "$job_dir/job.json" ] || finish_job || true
+    return 0
+  fi
+  for ((shard = 1; shard <= JOB_SHARDS; shard++)); do
+    has_machine "$shard" || continue
+    "cancel_$(transport)" "$shard" || failed=yes
+  done
   [ "$failed" = no ] || die "some shards could not be cancelled; they may have ended already"
 }
 
