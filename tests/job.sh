@@ -151,8 +151,17 @@ check "leftover untracked files are not" 0 herdhost job run --on box -- 'touch s
 check "... and tracked files are restored" 0 herdhost job run --on box -- 'test ! -e stray && grep -q two file'
 check "--fresh removes build output" 0 herdhost job run --on box --fresh -- 'test ! -e target/kept'
 herdhost job run --on box --workspace idle -- 'mkdir -p target && touch target/kept' >/dev/null 2>&1
+export HERDHOST_TEMP_DIR="$work/tmp"
+mkdir -p "$HERDHOST_TEMP_DIR"/{miniflare-old,miniflare-new,miniflare-written,other-old}/r2
+touch "$HERDHOST_TEMP_DIR/miniflare-written/r2/blob"
+find "$HERDHOST_TEMP_DIR"/{miniflare-old,other-old} -exec touch -d '7 hours ago' {} +
+touch -d '7 hours ago' "$HERDHOST_TEMP_DIR"/miniflare-written{/r2,}
+check "a job with enough disk space" 0 herdhost job run --on box -- true
+check "... leaves old test directories alone" 0 test -d "$HERDHOST_TEMP_DIR/miniflare-old"
 HERDHOST_START_FREE_GIB=999999 check "a job without enough disk space is no verdict" 75 herdhost job run --on box -- true
 check "... after idle workspaces lost their build output" 0 herdhost job run --on box --workspace idle -- 'test ! -e target/kept && grep -q two file'
+check "... and old test directories were removed" 1 test -e "$HERDHOST_TEMP_DIR/miniflare-old"
+check "... but none that is new, written to, or of another kind" 0 test -d "$HERDHOST_TEMP_DIR/miniflare-new" -a -d "$HERDHOST_TEMP_DIR/miniflare-written" -a -d "$HERDHOST_TEMP_DIR/other-old"
 herdhost job run --on box --workspace idle -- 'mkdir -p target && touch target/kept' >/dev/null 2>&1
 HERDHOST_LOW_DISK_GIB=999999 HERDHOST_DISK_CHECK_SECONDS=1 check "a job that runs low on disk space still finishes" 0 herdhost job run --on box -- 'mkdir -p target && touch target/own; sleep 4; test -e target/own'
 check "... names the largest workspaces" 0 grep -q "largest workspaces" "$(latest)shard-1/log"

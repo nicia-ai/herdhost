@@ -109,7 +109,9 @@ herdhost pool up shards 8 --spot --hours 2
   it is cancelled or runs out of time. Those of `docker compose` do not, because
   another process starts them: end them in the command.
 - Build output in a workspace is a cache. A job that finds less than 40 GiB free
-  removes the ignored files of the workspaces that were idle longest, and so does
+  first removes `/tmp/miniflare-*` directories in which nothing changed for 6
+  hours, which stopped test runs leave behind. Then it removes
+  the ignored files of the workspaces that were idle longest, and so does
   a running job below 20 GiB, after printing the largest workspaces. If that is
   not enough, or the disk is full when a command fails, the job has no verdict.
 - Compiled Rust crates are shared between workspaces through sccache.

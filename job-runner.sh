@@ -22,6 +22,10 @@ readonly START_FREE_GIB="${HERDHOST_START_FREE_GIB:-40}"
 readonly LOW_DISK_GIB="${HERDHOST_LOW_DISK_GIB:-20}"
 readonly DISK_CHECK_SECONDS="${HERDHOST_DISK_CHECK_SECONDS:-10}"
 readonly FULL_DISK_GIB="${HERDHOST_FULL_DISK_GIB:-2}"
+# Workers' test runtime leaves its storage in /tmp when a test run is stopped.
+readonly LEFTOVERS='miniflare-*'
+readonly LEFTOVER_MINUTES="${HERDHOST_LEFTOVER_MINUTES:-360}"
+readonly TEMP_DIR="${HERDHOST_TEMP_DIR:-/tmp}"
 readonly MAX_RESULT_BYTES=$((8 * 1024 * 1024))
 readonly shard_dir="$job_dir/shard-$shard"
 readonly results_dir="$shard_dir/results"
@@ -139,10 +143,21 @@ take_machine() {
 
 free_gib() { df -Pk "$HOME" | awk 'NR == 2 { print int($4 / 1048576) }'; }
 
+# Counts a directory as left over only when nothing in it changed for hours.
+remove_leftovers() {
+  local directory removed=0
+  while read -r directory; do
+    [ -z "$(find "$directory" -mmin "-$LEFTOVER_MINUTES" -print -quit)" ] || continue
+    ! rm -rf "$directory" || removed=$((removed + 1))
+  done < <(find "$TEMP_DIR" -maxdepth 1 -type d -user "$(id -u)" -name "$LEFTOVERS" -mmin "+$LEFTOVER_MINUTES")
+  [ "$removed" -eq 0 ] || echo "disk space is short: removed $removed directories that tests left in $TEMP_DIR"
+}
+
 # Build output is only a cache. When space is short, the workspaces that were
 # idle longest lose theirs; one with a job in it is locked and stays as it is.
 make_room() {
   local root="$1" wanted_gib="$2" lock name directory
+  [ "$(free_gib)" -ge "$wanted_gib" ] || remove_leftovers
   while read -r lock; do
     [ "$(free_gib)" -lt "$wanted_gib" ] || return 0
     name="${lock##*/workspace-}"
