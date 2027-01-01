@@ -168,6 +168,15 @@ check "... names the largest workspaces" 0 grep -q "largest workspaces" "$(lates
 check "... and cleans only the idle ones" 0 herdhost job run --on box --workspace idle -- 'test ! -e target/kept'
 HERDHOST_FULL_DISK_GIB=999999 check "a failure on a full disk is no verdict" 75 herdhost job run --on box -- 'exit 1'
 HERDHOST_FULL_DISK_GIB=999999 check "... but a pass counts" 0 herdhost job run --on box -- true
+export HERDHOST_SHUTDOWN_SCHEDULE="$work/shutdown"
+check "a job on a machine without a set end" 0 herdhost job run --on box -- true
+check "... announces none" 1 grep -q "machine stops" "$(latest)shard-1/log"
+printf 'USEC=%s000000\nWARN_WALL=1\nMODE=poweroff\n' "$(($(date +%s) + 1830))" >"$HERDHOST_SHUTDOWN_SCHEDULE"
+check "a job that fits before the machine stops" 0 herdhost job run --on box --timeout 20 -- true
+check "... is told when that is" 0 grep -q "machine stops at .*, in 30 minutes" "$(latest)shard-1/log"
+check "... without a warning" 1 grep -q "warning: this job may take" "$(latest)shard-1/log"
+check "a job that may not fit still runs" 0 herdhost job run --on box --timeout 40 -- true
+check "... with a warning" 0 grep -q "warning: this job may take 40 minutes" "$(latest)shard-1/log"
 check "result files come back" 0 herdhost job run --on box -- 'echo 42 >"$HERDHOST_RESULTS/answer"'
 check "... with their content" 0 grep -qx 42 "$(latest)shard-1/results/answer"
 check "a worker's job builds with its share of the CPUs" 0 herdhost job run --on box -- 'test "$CARGO_BUILD_JOBS" = 8 && test "$CARGO_PROFILE_TEST_DEBUG" = 0'

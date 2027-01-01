@@ -26,6 +26,7 @@ readonly FULL_DISK_GIB="${HERDHOST_FULL_DISK_GIB:-2}"
 readonly LEFTOVERS='miniflare-*'
 readonly LEFTOVER_MINUTES="${HERDHOST_LEFTOVER_MINUTES:-360}"
 readonly TEMP_DIR="${HERDHOST_TEMP_DIR:-/tmp}"
+readonly SHUTDOWN_SCHEDULE="${HERDHOST_SHUTDOWN_SCHEDULE:-/run/systemd/shutdown/scheduled}"
 readonly MAX_RESULT_BYTES=$((8 * 1024 * 1024))
 readonly shard_dir="$job_dir/shard-$shard"
 readonly results_dir="$shard_dir/results"
@@ -88,6 +89,17 @@ check_rust_version() {
 machine_facts() {
   printf 'machine: %s, %s CPUs, %s MiB memory, load %s\n' "$(uname -srm)" "$(nproc)" \
     "$(awk '/^MemTotal/ { print int($2 / 1024) }' /proc/meminfo)" "$(cut -d' ' -f1-3 /proc/loadavg)"
+}
+
+# A kept machine powers off at a set time, whatever runs on it then.
+announce_shutdown() {
+  local stops_at minutes_left
+  stops_at="$(sed -n 's/^USEC=\([0-9]*\)[0-9]\{6\}$/\1/p' "$SHUTDOWN_SCHEDULE" 2>/dev/null)" || return 0
+  [ -n "$stops_at" ] || return 0
+  minutes_left=$(((stops_at - $(date +%s)) / 60))
+  printf 'machine stops at %s, in %s minutes\n' "$(date -u -d "@$stops_at" +%Y-%m-%dT%H:%MZ)" "$minutes_left"
+  [ "$minutes_left" -ge "$JOB_TIMEOUT_MINUTES" ] ||
+    echo "warning: this job may take $JOB_TIMEOUT_MINUTES minutes; without an exit line it has no verdict"
 }
 
 slot_count() {
@@ -251,6 +263,7 @@ cd "$source_dir"
 [ -z "$(git status --porcelain)" ] || fail_setup "the workspace differs from $JOB_COMMIT"
 check_rust_version
 machine_facts
+[ "$mode" != worker ] || announce_shutdown
 printf 'commit:  %s\n' "$JOB_COMMIT"
 
 export HERDHOST_JOB="$JOB_ID" HERDHOST_COMMIT="$JOB_COMMIT" HERDHOST_RESULTS="$results_dir"

@@ -85,6 +85,10 @@ herdhost pool up shards 8 --spot --hours 2
   hours at a time, and will not start past its monthly hours (80). Its disk is
   billed while it is stopped. `pool down` deletes it. The monthly count starts
   again if the pool is made again, so also set an AWS budget alert.
+- The 12-hour stop does not wait for jobs. Every job prints when the machine stops
+  and warns if its timeout reaches past that. A job without an exit line has no
+  verdict. Before a long series, check the time left and run `pool start` after
+  the stop.
 - Each checkout gets its own workspace, named after its directory. Two jobs in
   one workspace wait for each other.
 - A machine runs one job per 8 CPUs; others wait. `HERDHOST_SLOTS` in the
