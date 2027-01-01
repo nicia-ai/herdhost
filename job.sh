@@ -174,12 +174,15 @@ start_on_latchkey() {
   git -C "$bare" bundle create -q "$context/source.bundle" refs/heads/herdhost
   rm -rf "$bare"
   cp "$job_dir/job.settings" "$job_dir/command.sh" "$repo_dir/job-runner.sh" "$context/"
-  options=(--quiet --detach --context "$context" --size "$size" --batch "$JOB_ID"
+  options=(--quiet --detach --context "$context" --size "$size" --batch "${LATCHKEY_BATCH:-$JOB_ID}"
     --timeout $(((JOB_TIMEOUT_MINUTES + LATCHKEY_SETUP_MINUTES) * 60)))
   [ -z "$budget" ] || options+=(--budget "$budget")
   for ((shard = 1; shard <= JOB_SHARDS; shard++)); do
     printf 'latchkey-%s\n' "$size" >"$job_dir/shard-$shard/machine"
-    latchkey run "${options[@]}" "bash job-runner.sh latchkey . $shard" >"$job_dir/shard-$shard/latchkey-id" ||
+    # Self-heal sends the output and files of a command that fails to an AI
+    # provider. The verdict comes from the runner's exit line, so Latchkey never
+    # has to see a failure.
+    latchkey run "${options[@]}" "bash job-runner.sh latchkey . $shard || true" >"$job_dir/shard-$shard/latchkey-id" ||
       printf 'herdhost: Latchkey did not start shard %s\n' "$shard" >&2
   done
   rm -rf "$context"
@@ -192,6 +195,8 @@ follow_latchkey() {
   # The runner's exit line is the verdict, so the CLI's own status adds nothing.
   latchkey logs "$remote_id" --follow >"$directory/log" 2>"$directory/latchkey-messages" || true
   latchkey status "$remote_id" --output json >"$directory/latchkey.json" 2>/dev/null || true
+  ! grep -q '^\[latchkey-bash-wrapper\] .*sidecar POST' "$directory/log" ||
+    printf 'warning: Latchkey treated shard %s as failed; self-heal may have sent its output to an AI provider\n' "$1" >&2
   take_results_from_log "$directory"
 }
 

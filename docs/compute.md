@@ -122,20 +122,29 @@ herdhost pool up shards 8 --spot --hours 2
 
 ## Latchkey
 
-- **Turn self-heal off for the workspace.** It can rerun a failed step and turn
-  it green, and it sends output and parts of files to an AI provider. If it acts
-  anyway, the job has no verdict.
-- To check the switch, run a job that fails the way self-heal likes:
-  `echo "npm ERR! code ETIMEDOUT" >&2; exit 1`. If it is on, the log shows
-  another try. The two `sidecar POST ... /diagnose` lines appear even when it is
-  off: that call stays on the runner. `heals` in the job's `latchkey.json` lists
-  what self-heal did.
+- **Turn self-heal off for the workspace.** When a command exits non-zero, it
+  sends the end of the output and up to four uploaded files to an AI provider,
+  keeps a record for 90 days, and may rerun the command and turn it green. There
+  is no switch for one job.
+- `herdhost job` also keeps failures away from it: on Latchkey the command
+  always exits 0, and the verdict comes from the exit line in the log. So
+  Latchkey's own pages show every finished job as passed; read `job.json`.
+- A `sidecar POST ... /diagnose` line in a log means that Latchkey saw a failure.
+  `herdhost job` warns about it. An empty `heals` in `latchkey.json` does not
+  show that nothing was sent: attempts that gave up are missing there.
+- To cap what one agent spends, give it a batch:
+  `latchkey budget set agent-a 10 --max-concurrent 5`, then
+  `export LATCHKEY_BATCH=agent-a`. The budget is for the batch's whole life and
+  an API key cannot raise it, so use a new name for each period.
 - The commit travels as a git bundle with its full history, because a plain
   upload leaves out `.git` and applies ignore rules. Files deleted in later
   commits are therefore included. The name check covers only the commit's own
   files, not the history.
 - One-off jobs return only a log, so result files travel inside it: at most
   8 MiB compressed per shard. Write reports there, not build output.
+- `latchkey cache save` and `restore` share files between jobs for 14 days, for
+  example one build for many test shards. A miss does not fail the job, so check
+  what was restored. A cached build is not a clean build.
 - Limits: 180 minutes per job with set-up, 16 CPUs, Linux x86-64 only, and the
   plan's number of jobs at once, shared by the whole workspace.
 - `--budget <dollars>` stops one shard at that cost. `--size` chooses the machine.

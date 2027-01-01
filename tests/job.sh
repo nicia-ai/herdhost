@@ -84,9 +84,10 @@ case "$1" in
     # The real upload holds back names that look like credentials.
     find "$dir" \( -name '*.env' -o -name '.env*' -o -name '*.key' -o -name '*.pem' -o -name .npmrc \) -delete
     ( cd "$dir"; mkdir home; export HOME="$dir/home"; bash -c "$*"; code=$?
-      if [ "$mode" = rerun ] && [ $code != 0 ]; then
+      [ $code = 0 ] || echo "[latchkey-bash-wrapper] BEGIN sidecar POST (url=http://localhost/diagnose)"
+      if [ "$mode" = rerun ]; then
         echo "[latchkey] self-heal is running this step again, try 1 of 3"; rm -rf source; bash -c "$*"
-      elif [ "$mode" = silent-rerun ] && [ $code != 0 ]; then rm -rf source; bash -c "$*"; fi
+      elif [ "$mode" = silent-rerun ]; then rm -rf source; bash -c "$*"; fi
       touch done ) >"$dir.log" 2>&1 </dev/null &
     echo "$id" ;;
   logs)
@@ -272,6 +273,9 @@ git config herdhost.latchkey true
 check "a passing command exits 0, with git history" 0 herdhost job run --on latchkey -- 'grep -q two file && [ "$(git rev-list --count HEAD)" = 2 ]'
 check "a failing command exits 1" 1 herdhost job run --on latchkey -- 'exit 9'
 check "its real exit code is recorded" 0 record '.shards[0].exit_code == 9'
+check "... and Latchkey does not see a failure" 1 grep -q 'sidecar POST' "$(latest)shard-1/log"
+HERDHOST_FULL_DISK_GIB=999999 check "a failure on a full disk is no verdict" 75 herdhost job run --on latchkey -- 'exit 1'
+check "... and Latchkey does not see that either" 1 grep -q 'sidecar POST' "$(latest)shard-1/log"
 check "result files travel in the log" 0 herdhost job run --on latchkey --shards 2 -- 'head -c 200000 /dev/urandom >"$HERDHOST_RESULTS/data"; sha256sum <"$HERDHOST_RESULTS/data"'
 check "... unchanged" 0 bash -c "cd '$(latest)shard-2' && grep -qF \"\$(sha256sum <results/data)\" log"
 check "... and are taken out of it" 1 grep -q '^herdhost-results' "$(latest)shard-2/log"
