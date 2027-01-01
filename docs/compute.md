@@ -125,6 +125,11 @@ herdhost pool up shards 8 --spot --hours 2
 - **Turn self-heal off for the workspace.** It can rerun a failed step and turn
   it green, and it sends output and parts of files to an AI provider. If it acts
   anyway, the job has no verdict.
+- To check the switch, run a job that fails the way self-heal likes:
+  `echo "npm ERR! code ETIMEDOUT" >&2; exit 1`. If it is on, the log shows
+  another try. The two `sidecar POST ... /diagnose` lines appear even when it is
+  off: that call stays on the runner. `heals` in the job's `latchkey.json` lists
+  what self-heal did.
 - The commit travels as a git bundle with its full history, because a plain
   upload leaves out `.git` and applies ignore rules. Files deleted in later
   commits are therefore included. The name check covers only the commit's own
