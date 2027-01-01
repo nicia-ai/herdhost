@@ -14,6 +14,7 @@ readonly job_dir
 . "$job_dir/job.settings"
 
 readonly EXIT_SETUP=70
+readonly CONTAINER_OWNER=herdhost.job
 readonly KILL_GRACE=30s
 readonly CPUS_PER_SLOT=8
 readonly EXCLUSIVE_WAIT_SECONDS="${HERDHOST_EXCLUSIVE_WAIT_SECONDS:-900}"
@@ -33,7 +34,34 @@ finish() {
   printf '\nherdhost-job %s shard %s exit %s\n' "$JOB_ID" "$shard" "$code"
   exit "$code"
 }
-trap '[ "$finished" = yes ] || printf "\nherdhost-job %s shard %s setup-failed\n" "$JOB_ID" "$shard"' EXIT
+
+# Containers run outside the job's session, so ending the job does not end them.
+# Podman reads this file for every container the job starts: an init process
+# passes signals on, and the annotation says whose container it is.
+mark_containers() {
+  printf '[containers]\ninit = true\nannotations = ["%s=%s/%s"]\n' \
+    "$CONTAINER_OWNER" "$JOB_ID" "$shard" >"$shard_dir/containers.conf"
+  export CONTAINERS_CONF_OVERRIDE="$shard_dir/containers.conf"
+}
+
+remove_containers() {
+  local container owner
+  [ -n "${CONTAINERS_CONF_OVERRIDE:-}" ] && command -v podman >/dev/null || return 0
+  for container in $(podman ps --quiet --no-trunc); do
+    owner="$(podman inspect --format "{{index .Config.Annotations \"$CONTAINER_OWNER\"}}" "$container" 2>/dev/null)" || continue
+    [ "$owner" = "$JOB_ID/$shard" ] || continue
+    if podman rm --force --time 0 "$container" >/dev/null; then
+      echo "removed container ${container:0:12}, which the job left running"
+    fi
+  done
+}
+
+# shellcheck disable=SC2329 # the trap calls it
+on_exit() {
+  remove_containers 6>&- 7>&- 8>&- 9>&- || true
+  [ "$finished" = yes ] || printf '\nherdhost-job %s shard %s setup-failed\n' "$JOB_ID" "$shard"
+}
+trap on_exit EXIT
 fail_setup() {
   printf 'herdhost: %s\n' "$1" >&2
   exit "$EXIT_SETUP"
@@ -226,11 +254,13 @@ if [ "$mode" = worker ]; then
   watch_disk "$HOME/herdhost" 6>&- 7>&- 8>&- 9>&- &
   watcher=$!
 fi
+mark_containers
 code=0
 # The job must not inherit the locks: a process it leaves behind would hold them.
 timeout --kill-after="$KILL_GRACE" "${JOB_TIMEOUT_MINUTES}m" \
   bash -eo pipefail "$job_dir/command.sh" </dev/null 6>&- 7>&- 8>&- 9>&- || code=$?
 [ -z "$watcher" ] || { pkill -P "$watcher" || true; kill "$watcher" 2>/dev/null || true; wait "$watcher" 2>/dev/null || true; }
+remove_containers 6>&- 7>&- 8>&- 9>&-
 [ "$code" -eq 0 ] || [ "$(free_gib)" -ge "$FULL_DISK_GIB" ] ||
   fail_setup "the job exited $code with a full disk, so its failure says nothing about the code"
 [ "$mode" != latchkey ] || print_results

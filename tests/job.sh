@@ -59,6 +59,17 @@ cat >"$work/bin/tail" <<'FAKE'
 case " $* " in *" -f "*) [ ! -e "$FAKE_ROOT/slow-log" ] || sleep 5 ;; esac
 exec /usr/bin/tail "$@"
 FAKE
+# A container is a file that holds its owner, which podman takes from its settings.
+cat >"$work/bin/podman" <<'FAKE'
+#!/bin/bash
+containers="$FAKE_ROOT/containers"; mkdir -p "$containers"
+case "$1" in
+  run) sed -n 's/^annotations = \["herdhost.job=\(.*\)"\]$/\1/p' "$CONTAINERS_CONF_OVERRIDE" >"$containers/$2" ;;
+  ps) ls "$containers" ;;
+  inspect) cat "$containers/${!#}" ;;
+  rm) rm "$containers/${!#}" ;;
+esac
+FAKE
 # $FAKE_ROOT/latchkey-mode: rerun, cut or damage what comes back.
 cat >"$work/bin/latchkey" <<'FAKE'
 #!/bin/bash
@@ -205,6 +216,18 @@ sleep 2
 check "cancel stops it" 0 herdhost job cancel "$detached"
 check "... which is no verdict" 75 herdhost job wait "$detached"
 check "... and nothing of it still runs" 1 pgrep -f 'sleep 300'
+# A login shell resets PATH, so the stand-in has to be added to it again.
+echo "PATH=\"$work/bin:\$PATH\"" >"$FAKE_ROOT/box/.bash_profile"
+podman ps >/dev/null && echo job-of-somebody-else/1 >"$FAKE_ROOT/containers/other"
+check "a job that leaves a container behind passes" 0 herdhost job run --on box -- 'podman run left'
+check "... and the container is removed" 1 test -e "$FAKE_ROOT/containers/left"
+herdhost job run --on box --detach -- 'podman run cancelled; sleep 300' >"$work/output" 2>&1
+detached_container="$(grep -E '^job-' "$work/output")"
+sleep 2
+check "a job with a container is cancelled" 0 herdhost job cancel "$detached_container"
+sleep 1
+check "... and its container is removed" 1 test -e "$FAKE_ROOT/containers/cancelled"
+check "... but no container of another job" 0 test -e "$FAKE_ROOT/containers/other"
 interrupted="$(cp -R "$HERDHOST_JOBS_DIR/$detached" "$HERDHOST_JOBS_DIR/job-interrupted" && echo job-interrupted)"
 rm -rf "$HERDHOST_JOBS_DIR/$interrupted"/{job.json,follower,shard-1/*}
 sed -i.bak "s/^JOB_ID=.*/JOB_ID=$interrupted/" "$HERDHOST_JOBS_DIR/$interrupted/job.settings"
@@ -213,7 +236,7 @@ check "... and leaves it open" 1 test -e "$HERDHOST_JOBS_DIR/$interrupted/job.js
 check "cancel closes it" 0 herdhost job cancel "$interrupted"
 check "... so that list no longer calls it unfinished" 0 bash -c "'$repo_dir/herdhost' job list | grep '$interrupted' | grep -q no-verdict"
 check "no lock is held after the jobs" 0 locks_are_free
-# A login shell resets PATH, so the fake compiler is a function there.
+# The fake compiler is a function there, because the real one comes first in PATH.
 echo 'rustc() { echo "rustc 1.100.1 (test)"; }; export -f rustc' >"$FAKE_ROOT/box/.bash_profile"
 printf '[toolchain]\nchannel = "1.100.1"\n' >rust-toolchain.toml && git add . && git commit -qm pin
 check "the pinned Rust version is accepted" 0 herdhost job run --on box -- true

@@ -105,6 +105,9 @@ herdhost pool up shards 8 --spot --hours 2
 - Nothing limits a job's memory. Keep to the job's share, about 14 GB on a
   machine with 2 GB per CPU, and give containers a `--memory` limit. One job
   above its share can stop every other job and SSH.
+- Containers started with `docker run` or `podman run` end with the job, also when
+  it is cancelled or runs out of time. Those of `docker compose` do not, because
+  another process starts them: end them in the command.
 - Build output in a workspace is a cache. A job that finds less than 40 GiB free
   removes the ignored files of the workspaces that were idle longest, and so does
   a running job below 20 GiB, after printing the largest workspaces. If that is
