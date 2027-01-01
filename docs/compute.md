@@ -57,6 +57,10 @@ and cloud credentials, and only the compute agent holds those.
    and `vitest --shard=$HERDHOST_SHARD/$HERDHOST_SHARDS` do so directly.
 2. Pin tools in the repository, and install missing ones in a set-up script the
    command calls first. A Latchkey machine is a plain Ubuntu 24.04.
+   On a kept machine, put pinned versions beside the machine's own, never over
+   them: `~/tools/<tool>-<version>/`, with links in `~/tools/<project>/bin`.
+   Check each download against its published checksum. The job starts with
+   `export PATH="$HOME/tools/<project>/bin:$PATH"`.
 3. Check that every test ran: sum the counts of all shards and compare with the
    expected number. A filter that matches nothing also exits 0.
 4. For Latchkey, the repository's owner allows it once per clone:
